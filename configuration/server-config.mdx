@@ -1,0 +1,132 @@
+---
+title: "GooseRelayVPN server_config.json complete field reference"
+description: "Complete reference for every field in server_config.json, including bind address, the shared AES tunnel key, optional upstream SOCKS5 proxy, and HTTP endpoints."
+---
+
+The exit server reads a single JSON file at startup (default `server_config.json`, override with `-config <path>`). It exposes two HTTP endpoints on the configured address: `GET /healthz` for liveness checks and `POST /tunnel` for the encrypted data path. Every field is documented below.
+
+## Example configuration
+
+```json server_config.json
+{
+  "server_host": "0.0.0.0",
+  "server_port": 8443,
+  "tunnel_key": "a3f1c2d4e5b6a7f8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
+  "upstream_proxy": "",
+  "debug_timing": false
+}
+```
+
+<Warning>
+  Never share `server_config.json` or the value of `tunnel_key`. Anyone who holds this key can send arbitrary TCP traffic through your VPS exit server. Treat it like a server-admin password.
+</Warning>
+
+## Field reference
+
+### Bind address
+
+<ParamField path="server_host" type="string" default="0.0.0.0">
+  IP address on which the exit server binds. The default `0.0.0.0` listens on all network interfaces, which is the correct setting for a VPS that needs to accept inbound connections from Google's network. Change this only if you want the server to bind to a specific interface.
+</ParamField>
+
+<ParamField path="server_port" type="integer" default="8443">
+  TCP port on which the exit server listens. Must be between 1 and 65535. This port must be reachable from Google's Apps Script infrastructure on the public internet. After changing it, update the `VPS_URL` constant in `apps_script/Code.gs` and redeploy.
+
+  Open the port in your VPS firewall before starting the server:
+
+  ```bash
+  sudo ufw allow 8443/tcp
+  ```
+
+  Also add an inbound rule for TCP 8443 in your cloud provider's security group or firewall (called "Security Groups" on AWS/Hetzner, "Firewall Rules" on DigitalOcean/Vultr).
+</ParamField>
+
+### Encryption
+
+<ParamField path="tunnel_key" type="string" required>
+  A 64-character lowercase hexadecimal string representing a 32-byte AES-256 key. This value must be byte-identical to the `tunnel_key` in `client_config.json`. A mismatch causes the server to silently drop all frames — the client will connect but no traffic will flow.
+
+  Generate a fresh key once with the included script and paste the same output into both config files:
+
+  ```bash
+  bash scripts/gen-key.sh
+  ```
+
+  Do not add spaces, quotes, or newlines around the value.
+</ParamField>
+
+### Upstream proxy
+
+<ParamField path="upstream_proxy" type="string">
+  Optional SOCKS5 URL. When set, the exit server routes all outbound TCP connections through this proxy instead of dialing target hosts directly. Leave the field empty or omit it entirely to dial directly.
+
+  The primary use case is Cloudflare WARP: install WARP on your VPS, which creates a local SOCKS5 listener on port 40000, then set:
+
+  ```json
+  "upstream_proxy": "socks5://127.0.0.1:40000"
+  ```
+
+  With WARP active, DNS is resolved by the proxy and target sites see a Cloudflare IP instead of your VPS datacenter IP — useful when your VPS IP is flagged by Cloudflare's bot-scoring system. The value must be a valid `socks5://host:port` URL; any other scheme is rejected at startup.
+</ParamField>
+
+### Diagnostics
+
+<ParamField path="debug_timing" type="boolean" default="false">
+  When `true`, the server logs per-session DNS resolution time, TCP dial time, and time to first upstream byte for every connection. Use this to determine whether latency is coming from DNS, the TCP handshake to the target, or the tunnel itself. Leave `false` in normal operation.
+</ParamField>
+
+## HTTP endpoints
+
+The server exposes two endpoints once it starts. Both are served over plain HTTP (not HTTPS) — TLS is handled by the domain-fronted connection between the client and Google; the Apps Script-to-VPS leg is a server-side request that travels across the internet in plaintext, which is acceptable because the payload is already AES-GCM encrypted end-to-end.
+
+<AccordionGroup>
+  <Accordion title="GET /healthz">
+    Liveness check. Returns HTTP 200 with an empty body when the server is up and the AES key is loaded. The client pre-flight check calls this endpoint. You can also verify it manually:
+
+    ```bash
+    curl http://YOUR.VPS.IP:8443/healthz
+    ```
+
+    A `200` response confirms the server is reachable on that port. If the command times out, check your VPS firewall and cloud provider security group.
+  </Accordion>
+  <Accordion title="POST /tunnel">
+    Encrypted data endpoint. Apps Script posts base64-encoded AES-GCM batches here. The server decrypts each batch, demultiplexes frames by session ID, and dials the target host for new sessions. This endpoint is not intended for direct use — only Apps Script should call it.
+
+    A frame that fails `AES-GCM Open()` (wrong key, corrupted body, or a replayed nonce) is dropped silently without closing the connection.
+  </Accordion>
+</AccordionGroup>
+
+## Running as a systemd service
+
+To keep the server running after a VPS reboot, create a systemd unit. The repository ships a template at `scripts/goose-relay.service`. A minimal version:
+
+```ini /etc/systemd/system/goose-relay.service
+[Unit]
+Description=GooseRelayVPN exit server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root
+ExecStart=/root/goose-server-linux -config /root/server_config.json
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable goose-relay
+sudo systemctl start goose-relay
+sudo systemctl status goose-relay --no-pager
+```
+
+<Note>
+  Adjust the `WorkingDirectory` and `ExecStart` paths if your binary is not in `/root`.
+</Note>

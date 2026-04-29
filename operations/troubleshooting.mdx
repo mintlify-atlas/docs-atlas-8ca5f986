@@ -1,0 +1,135 @@
+---
+title: "Troubleshooting GooseRelayVPN: pre-flight, ports, keys"
+description: "Diagnose and fix GooseRelayVPN problems: pre-flight check failures, port 8443 firewall issues, AES key mismatches, stale deployments, and DNS leaks."
+---
+
+Most GooseRelayVPN problems fall into a small number of categories: the client cannot reach Google, the VPS port is not reachable from the internet, the AES key is mismatched between client and server, or the Apps Script deployment is stale. The pre-flight check that runs automatically at client startup is designed to surface these issues with an actionable message before any real traffic flows.
+
+## The Pre-Flight Check
+
+Every time you start `goose-client`, it runs an end-to-end probe before accepting SOCKS5 connections. The check verifies three things in sequence: that a domain-fronted HTTPS connection to Google can be established, that Apps Script can forward a test frame to your VPS, and that the AES key on the VPS matches the one in your client config.
+
+When everything is healthy you see:
+
+```
+CLIENT  INFO    pre-flight OK: relay healthy, AES key matches end-to-end
+```
+
+When something is wrong, the client prints an actionable message describing what failed, then continues anyway in case the condition is transient:
+
+```
+CLIENT  WARN    pre-flight FAILED:
+CLIENT  WARN      <specific error message here>
+CLIENT  INFO    continuing anyway — the issue may be transient or recover on its own
+```
+
+<Note>
+  You can verify the VPS is reachable independently of the client by running `curl http://YOUR.VPS.IP:8443/healthz` from any machine. The server's `/healthz` endpoint returns HTTP 200 when `goose-server` is up and listening. If this `curl` times out, the server is either not running or port 8443 is blocked by a firewall.
+</Note>
+
+## Problem / Solution Reference
+
+<AccordionGroup>
+  <Accordion title='Pre-flight fails: "cannot reach Apps Script"'>
+    **What it means:** The client's domain-fronted HTTPS connection to Google failed before the request even reached Apps Script. This is a network-level failure on the client side, not a VPS issue.
+
+    **How to fix it:** Check the `google_host` value in `client_config.json`. The field must contain a live Google edge IP. The default `216.239.38.120` works in most regions, but some networks block specific IPs in the `216.239.x.0/24` range. Try substituting another IP from that range — for example `216.239.32.120`, `216.239.34.120`, or `216.239.36.120` — until one succeeds.
+  </Accordion>
+
+  <Accordion title='Pre-flight fails: "HTTP 204 — key mismatch"'>
+    **What it means:** The connection to Apps Script succeeded and the VPS replied, but it returned HTTP 204 to signal that the AES key presented in the probe frame does not match the key stored in `server_config.json`. The VPS drops frames whose GCM authentication tag is invalid and sends back 204 as a diagnostic signal.
+
+    **How to fix it:** Open both config files and compare the `tunnel_key` field character by character — or, more reliably, run `grep tunnel_key client_config.json server_config.json` on the respective machines. The values must be byte-identical 64-character hex strings. If they differ, regenerate the key with `bash scripts/gen-key.sh`, paste the new value into both files, and restart `goose-server`.
+  </Accordion>
+
+  <Accordion title='Pre-flight fails: "Apps Script cannot reach your VPS"'>
+    **What it means:** The client reached Apps Script successfully, but Apps Script could not forward the probe frame to your VPS. Either port 8443 is not open or the cloud provider's network firewall is blocking the connection.
+
+    **How to fix it:** On your VPS, run:
+
+    ```bash
+    sudo ufw allow 8443/tcp
+    ```
+
+    Then check your cloud provider's control panel. AWS and Hetzner call this "Security Groups", DigitalOcean and Vultr call it "Firewall Rules". Add an inbound rule allowing TCP on port 8443 from any source (`0.0.0.0/0`). After applying the rule, verify from your own machine:
+
+    ```bash
+    curl http://YOUR.VPS.IP:8443/healthz
+    ```
+
+    An HTTP 200 response confirms the path is clear.
+  </Accordion>
+
+  <Accordion title='Log says "relay returned non-batch payload"'>
+    **What it means:** Instead of an encrypted batch, Apps Script returned an HTML page — typically a Google sign-in page or an error page. The client cannot decrypt HTML, so it logs this warning.
+
+    **How to fix it:** There are two common causes. First, the Deployment ID in `script_keys` is stale or was never published — check that you clicked **Deploy → New deployment** (not just **Save**) and that `script_keys` contains the ID from that new deployment. Second, **Who has access** was not set to **Anyone** during deployment; re-deploy with that setting correct. After re-deploying, update `script_keys` in `client_config.json` with the new Deployment ID and restart the client.
+  </Accordion>
+
+  <Accordion title='Log says "relay returned HTTP 404 via …"'>
+    **What it means:** The `/exec` URL constructed from the Deployment ID in `script_keys` returned 404. The deployment either never existed or was deleted in the Apps Script editor.
+
+    **How to fix it:** Open the Apps Script editor, click **Deploy → New deployment**, and copy the new Deployment ID. Paste it into `script_keys` in `client_config.json` and restart the client. Do not use a deployment ID from a deployment that has been deleted or unpublished.
+  </Accordion>
+
+  <Accordion title='Log says "relay returned HTTP 500 via …"'>
+    **What it means:** Apps Script ran successfully but could not reach the `VPS_URL` you set in `Code.gs`. This is an Apps-Script-to-VPS connectivity failure — distinct from a client-to-Google failure.
+
+    **How to fix it:** Check three things in order: (1) open `Code.gs` in the Apps Script editor and confirm the `VPS_URL` constant contains the correct IP and port, e.g. `http://YOUR.VPS.IP:8443/tunnel`; (2) SSH into the VPS and confirm `goose-server` is running (`sudo systemctl status goose-relay`); (3) verify port 8443 is reachable from the internet with `curl http://YOUR.VPS.IP:8443/healthz` from any external machine.
+  </Accordion>
+
+  <Accordion title='Log says "relay request failed via …: timeout"'>
+    **What it means:** The client's domain-fronted HTTPS connection to the Google edge IP timed out. This is the same class of failure as "cannot reach Apps Script" but surfaces during an active poll rather than the pre-flight check.
+
+    **How to fix it:** Try a different value for `google_host` in `client_config.json`. Any IP in the `216.239.x.120` range that is routed to Google's infrastructure will work. Common alternates: `216.239.32.120`, `216.239.34.120`, `216.239.36.120`, `216.239.38.120`. Change the value and restart the client.
+  </Accordion>
+
+  <Accordion title="Browser hangs on every request">
+    **What it means:** The browser is connected to the SOCKS5 proxy but is resolving DNS locally before sending traffic to the proxy. The resolved IP goes directly from your computer to the target — bypassing the tunnel entirely — and often fails or leaks.
+
+    **How to fix it:** Enable DNS-through-proxy in your browser:
+
+    - **Firefox:** Settings → Network Settings → Manual proxy configuration → check **Proxy DNS when using SOCKS v5**.
+    - **Chrome/Edge with FoxyProxy or SwitchyOmega:** Choose **SOCKS5** (not SOCKS4) and enable the "send DNS through proxy" or "remote DNS" option in the extension settings.
+
+    After changing this setting, all DNS lookups will travel through `goose-client` and be resolved at the VPS exit, which is the intended behavior.
+  </Accordion>
+
+  <Accordion title='"[exit] dial X: timeout" in VPS server logs'>
+    **What it means:** The VPS decrypted the frame and attempted to open a TCP connection to the target host, but the connection attempt timed out. The tunnel itself is working correctly — the issue is with outbound connectivity from your VPS.
+
+    **Two common causes:**
+    - The target host actively blocks connections from datacenter IP ranges (common for some banking or streaming sites).
+    - Your VPS has no outbound connectivity on the port the target uses (e.g., port 25 for SMTP is blocked by most providers by default).
+
+    **How to address it:** For datacenter-blocked sites, consider setting `upstream_proxy` in `server_config.json` to route traffic through Cloudflare WARP (`socks5://127.0.0.1:40000` after installing WARP on the VPS). This replaces your VPS's datacenter IP with a Cloudflare residential-adjacent IP. For blocked ports, check your VPS provider's documentation on outbound port restrictions.
+  </Accordion>
+
+  <Accordion title="Cloudflare-protected sites show captchas or access denied">
+    **What it means:** This is expected behavior, not a tunnel bug. Your VPS has a datacenter ASN (Autonomous System Number), and Cloudflare's bot-scoring system assigns a low trust score to traffic from datacenter ranges by default. The captcha challenge is Cloudflare's response to the datacenter IP, not to anything GooseRelayVPN is doing wrong.
+
+    **What you can do:** Setting `upstream_proxy` in `server_config.json` to Cloudflare WARP routes outbound connections through Cloudflare's own network, which removes the datacenter ASN penalty for many sites. There is no fix that works universally — some sites will always challenge or block datacenter exit IPs.
+  </Accordion>
+
+  <Accordion title="YouTube buffers heavily at 1080p">
+    **What it means:** This is an expected consequence of the tunnel's architecture. Every byte of data travels through at least one round-trip to Google Apps Script, which adds approximately 300–800 ms of dispatch latency per HTTP poll. High-bitrate video requires sustained throughput that this latency makes difficult to maintain at 1080p.
+
+    **What helps:** Switch to 480p, which is comfortable within the tunnel's typical throughput. Adding multiple Deployment IDs to `script_keys` spawns additional poll workers (3 per key) and increases parallel throughput, which improves streaming at the cost of more Apps Script quota consumption.
+  </Accordion>
+
+  <Accordion title="One deployment hits its daily quota mid-session">
+    **What it means:** Each Apps Script deployment is limited to approximately 20,000 executions per day on a free Google account. The client polls roughly once per second when active, so a single deployment can sustain several hours of steady use before hitting the cap.
+
+    **What happens automatically:** If `script_keys` contains more than one Deployment ID, the client's health-aware scheduler detects quota errors (HTTP 429 or repeated failures) and blacklists the affected deployment using exponential backoff — starting at 3 seconds and increasing up to ~48 seconds — while continuing to use the remaining deployments without interruption. With only one deployment, browsing stops until the quota resets (around 10:30 AM Iran time / midnight Pacific).
+
+    **How to prevent it:** Add two or three more Deployment IDs to `script_keys`. Each additional ID adds its own ~20,000 req/day quota bucket and spawns 3 more concurrent poll workers.
+  </Accordion>
+
+  <Accordion title="No errors in logs but no traffic flows (mismatched AES keys)">
+    **What it means:** This is the subtlest failure mode. When the AES-GCM key on the client and server do not match, the server's `Open()` call fails on every frame and the frames are silently dropped — no error is logged on the server side because unauthenticated frames are discarded without comment. The client sends data and receives nothing back, but logs no explicit error because the HTTP round-trips themselves succeed.
+
+    **How to diagnose it:** SSH into the VPS and watch the server logs (`sudo journalctl -u goose-relay -f`), then make a request through the proxy. If you see no `[exit] dial ...` lines appearing when the client is actively sending traffic, the frames are being dropped due to decryption failure.
+
+    **How to fix it:** Compare `tunnel_key` in `client_config.json` with `tunnel_key` in `server_config.json` byte for byte. They must be the same 64-character hexadecimal string. The safest fix is to regenerate the key with `bash scripts/gen-key.sh`, paste the output into both config files, and restart `goose-server`.
+  </Accordion>
+</AccordionGroup>

@@ -1,0 +1,108 @@
+---
+title: "Scale GooseRelayVPN with multiple Apps Script deployments"
+description: "How to add multiple Apps Script deployment IDs and SNI hosts to increase throughput, quota, and resilience — without any changes to your VPS."
+---
+
+Each Google Apps Script deployment is rate-limited to roughly 20,000 executions per day on a free Google account. The client polls approximately once per second when a session is idle, which means steady daytime use can exhaust a single deployment's quota before midnight. Adding more Deployment IDs to `script_keys` is the primary way to scale past that limit, and it also increases parallel throughput because the client spawns three concurrent poll workers per deployment.
+
+## How quota and parallelism scale
+
+The relationship between deployment IDs and worker threads is linear:
+
+| `script_keys` entries | Concurrent poll workers | Daily quota (approx.) |
+|---|---|---|
+| 1 | 3 | 20,000 calls |
+| 2 | 6 | 40,000 calls |
+| 3 | 9 | 60,000 calls |
+| 6 | 18 | 120,000 calls |
+
+More workers means more in-flight HTTP requests to Apps Script at any moment, which increases the amount of data the tunnel can move in parallel — not just the daily ceiling.
+
+<Note>
+  You do not need to change anything on your VPS when adding more deployments. The server only needs one AES key; all deployments forward to the same `/tunnel` endpoint.
+</Note>
+
+## Adding multiple deployment IDs
+
+Deploy `apps_script/Code.gs` as a web app one or more times — under the same Google account or across different accounts — then list all Deployment IDs in `script_keys`:
+
+```json client_config.json
+{
+  "socks_host": "127.0.0.1",
+  "socks_port": 1080,
+  "google_host": "216.239.38.120",
+  "sni": "www.google.com",
+  "script_keys": [
+    "AKfycbXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "AKfycbYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY",
+    "AKfycbZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+  ],
+  "tunnel_key": "a3f1c2d4e5b6a7f8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
+}
+```
+
+You can paste either the bare Deployment ID (the segment between `/s/` and `/exec`) or the full `/exec` URL — the client normalizes both forms and deduplicates the list automatically.
+
+<Warning>
+  All deployments must use the same `tunnel_key`. Every deployment forwards encrypted frames to the same VPS, which has only one AES key loaded. Using a different key for any deployment causes that deployment's frames to be silently dropped.
+</Warning>
+
+## What the client does automatically
+
+When `script_keys` contains more than one entry, the client applies three strategies to keep traffic flowing without any user intervention:
+
+<Steps>
+  <Step title="Round-robin dispatch">
+    Outgoing polls are distributed across all configured deployments in round-robin order. No single deployment handles a disproportionate share of traffic under normal conditions.
+  </Step>
+  <Step title="Health-aware blacklisting">
+    If a deployment returns errors or timeouts, the client exponentially backs off from it: 3 s, 6 s, 12 s, 24 s, up to approximately 48 s. All other deployments continue to serve traffic during the backoff window. Once the backoff expires, the client tries the deployment again — so a quota reset or transient 5xx resolves itself automatically.
+  </Step>
+  <Step title="Same-poll failover">
+    If a poll fails on one deployment, the client immediately retries the same payload on a different deployment within the same poll cycle. This means a transient quota event or HTTP 500 does not drop any in-flight data.
+  </Step>
+</Steps>
+
+## Using multiple Google accounts
+
+Each Apps Script deployment has its own ~20,000 calls/day quota. Deployments under different Google accounts are independent — their quotas do not share a common pool. To maximize available quota, you can deploy `Code.gs` under multiple Google accounts:
+
+<Steps>
+  <Step title="Create or sign in to a second Google account">
+    Go to [script.google.com](https://script.google.com/) and sign in with the second account.
+  </Step>
+  <Step title="Create a new Apps Script project and deploy">
+    Paste `apps_script/Code.gs`, set `VPS_URL` to your VPS address, and deploy as a web app with **Execute as: Me** and **Who has access: Anyone**. Copy the Deployment ID.
+  </Step>
+  <Step title="Add the ID to script_keys">
+    Append the new ID to the `script_keys` array in `client_config.json`. No VPS changes needed.
+  </Step>
+</Steps>
+
+## Multiple SNI hosts for additional bandwidth
+
+The `sni` field accepts an array of TLS SNI hostnames. Each SNI host uses a separate throttle bucket on the Google CDN, which can multiply available bandwidth in regions that rate-limit connections per domain name:
+
+```json client_config.json
+{
+  "socks_host": "127.0.0.1",
+  "socks_port": 1080,
+  "google_host": "216.239.38.120",
+  "sni": ["www.google.com", "mail.google.com", "accounts.google.com"],
+  "script_keys": [
+    "AKfycbXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "AKfycbYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY"
+  ],
+  "tunnel_key": "a3f1c2d4e5b6a7f8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
+}
+```
+
+The client round-robins across the SNI list per request, so each outgoing poll picks the next SNI host in sequence. The number of SNI hosts is independent of the number of deployment IDs — you can combine both for maximum throughput.
+
+## Quota reset timing
+
+Each Google account's Apps Script quota resets approximately at **midnight Pacific time** (roughly 10:30 AM Iran Standard Time / GMT+3:30). If you exhaust a single deployment mid-session and `script_keys` has only one entry, browsing stops until the quota resets. With multiple entries from different accounts, the client automatically avoids the exhausted deployment and continues on the others.
+
+<Tip>
+  A practical starting point for sustained daytime browsing is two deployments under separate Google accounts. That gives you six concurrent workers and a combined quota of ~40,000 calls/day, which is enough for typical browsing at any hour.
+</Tip>

@@ -1,0 +1,76 @@
+{
+  "projectType": "cli-tool",
+  "projectName": "GooseRelayVPN",
+  "projectDescription": "A SOCKS5 VPN that tunnels raw TCP through Google Apps Script to a self-hosted VPS exit server using AES-256-GCM encryption and domain fronting.",
+  "theme": "aspen",
+  "primaryColor": "#94cb04",
+  "lightColor": "#545454",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Setup",
+            "pages": [
+              "setup/vps-server",
+              "setup/apps-script",
+              "setup/client"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "configuration/client-config",
+              "configuration/server-config",
+              "configuration/multi-deployment"
+            ]
+          },
+          {
+            "group": "Architecture & Security",
+            "pages": [
+              "internals/how-it-works",
+              "internals/wire-format",
+              "internals/security"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/systemd",
+              "operations/troubleshooting"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Tunnels raw TCP (not just HTTP) through Google Apps Script as a domain-fronted relay",
+    "AES-256-GCM end-to-end encryption — Google never sees plaintext or holds the key",
+    "Domain fronting: TLS SNI set to www.google.com, traffic appears as Google traffic to firewalls",
+    "SOCKS5 proxy interface compatible with browsers, SSH, IMAP, and any TCP application",
+    "Multi-deployment round-robin with health-aware blacklisting and automatic failover",
+    "3 concurrent long-poll workers per Apps Script deployment for full-duplex streaming",
+    "Pre-flight startup check verifies Apps Script reachability, VPS connectivity, and key match",
+    "Optional upstream SOCKS5 proxy on the VPS for routing through Cloudflare WARP or similar"
+  ],
+  "publicApiSurface": [
+    "goose-client -config client_config.json",
+    "goose-server -config server_config.json",
+    "client_config.json: socks_host, socks_port, google_host, sni, script_keys, tunnel_key, debug_timing",
+    "server_config.json: server_host, server_port, tunnel_key, upstream_proxy, debug_timing",
+    "GET /healthz — VPS health check endpoint (returns HTTP 200)",
+    "POST /tunnel — VPS tunnel endpoint (receives encrypted batch from Apps Script)",
+    "apps_script/Code.gs doPost() — Apps Script forwarder function",
+    "scripts/gen-key.sh — generates 64-char hex AES-256 key"
+  ]
+}

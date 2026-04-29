@@ -1,0 +1,118 @@
+---
+title: "GooseRelayVPN client_config.json complete field reference"
+description: "Every field in client_config.json: SOCKS5 listener, Google fronting, Apps Script deployment IDs, the AES-256 tunnel key, and per-session timing diagnostics."
+---
+
+The client reads a single JSON file at startup (default `client_config.json`, override with `-config <path>`). Every field is documented below. Fields marked **required** must be present or the client will exit with an actionable error message before opening the SOCKS5 listener.
+
+## Example configuration
+
+The example file shipped with the repository shows all supported fields:
+
+```json client_config.json
+{
+  "debug_timing": false,
+  "socks_host": "127.0.0.1",
+  "socks_port": 1080,
+  "google_host": "216.239.38.120",
+  "sni": ["www.google.com", "mail.google.com", "accounts.google.com"],
+  "script_keys": [
+    "AKfycbXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "AKfycbYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY"
+  ],
+  "tunnel_key": "a3f1c2d4e5b6a7f8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
+}
+```
+
+<Warning>
+  Never share `client_config.json` or the value of `tunnel_key`. Anyone who holds this key can tunnel arbitrary TCP traffic through your VPS. Treat it like a server-admin password and generate a fresh one for every deployment using `bash scripts/gen-key.sh`.
+</Warning>
+
+## Field reference
+
+### SOCKS5 listener
+
+<ParamField path="socks_host" type="string" default="127.0.0.1">
+  Host or IP address on which the local SOCKS5 listener binds. The default `127.0.0.1` restricts access to the local machine only. Set to `0.0.0.0` to accept connections from other devices on your LAN. See [LAN sharing](/configuration/client-config#lan-sharing) below before changing this.
+</ParamField>
+
+<ParamField path="socks_port" type="integer" default="1080">
+  TCP port for the local SOCKS5 listener. Must be between 1 and 65535. The default `1080` is the IANA-registered SOCKS port and works with most proxy-aware applications out of the box. Change it only if another service is already using port 1080.
+</ParamField>
+
+### Google fronting
+
+<ParamField path="google_host" type="string" default="216.239.38.120">
+  IP address or hostname of the Google edge node to connect to. The client always dials this address on port 443 and presents an SNI from `sni` so TLS termination lands on Google infrastructure. The default `216.239.38.120` is a stable Google anycast IP. If connections time out, try another address in the `216.239.x.120` range.
+</ParamField>
+
+<ParamField path="sni" type="string | string[]" default="www.google.com">
+  TLS Server Name Indication (SNI) presented during the handshake. Accepts either a single string or an array of strings. When an array is supplied, the client round-robins across all hosts and each host gets its own throttle bucket on the Google CDN — useful in regions that rate-limit traffic per domain name, as multiple SNI hosts can multiply the available bandwidth.
+
+  ```json
+  "sni": ["www.google.com", "mail.google.com", "accounts.google.com"]
+  ```
+</ParamField>
+
+### Apps Script relay
+
+<ParamField path="script_keys" type="string[]" required>
+  Array of one or more Apps Script Deployment IDs. At least one entry is required. Each ID spawns three concurrent long-poll workers, so three IDs give nine workers in total. IDs are deduplicated automatically.
+
+  You can paste either the bare Deployment ID (the segment between `/s/` and `/exec` in the web app URL) or the full `/exec` URL — the client extracts the ID either way:
+
+  ```json
+  "script_keys": [
+    "AKfycbXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "https://script.google.com/macros/s/AKfycbYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY/exec"
+  ]
+  ```
+
+  Every observed Deployment ID starts with `AKfycb` and is at least 70 characters long. The client validates this format at startup and prints an actionable error if the value looks like an editor URL, a script ID, or a placeholder.
+</ParamField>
+
+### Encryption
+
+<ParamField path="tunnel_key" type="string" required>
+  A 64-character lowercase hexadecimal string representing a 32-byte AES-256 key. This key is used to seal and open every AES-GCM frame on the wire. It must be byte-identical to the `tunnel_key` in `server_config.json` on your VPS — a one-character difference causes the server to silently drop all frames.
+
+  Generate a fresh key with the included script:
+
+  ```bash
+  bash scripts/gen-key.sh
+  ```
+
+  Paste the 64-character output into both config files. Do not add spaces, quotes, or newlines around the value.
+</ParamField>
+
+### Diagnostics
+
+<ParamField path="debug_timing" type="boolean" default="false">
+  When `true`, the client logs per-session time-to-first-byte (TTFB) and per-poll Apps Script round-trip latency (RTT) to help pinpoint where a slow connection is spending its time. Leave this `false` in normal operation to avoid noisy output.
+</ParamField>
+
+## LAN sharing
+
+By default the SOCKS5 listener only accepts connections from `127.0.0.1`. To share the tunnel with other devices on your network, set `socks_host` to `0.0.0.0` and restart the client:
+
+```json
+{
+  "socks_host": "0.0.0.0",
+  "socks_port": 1080
+}
+```
+
+<Warning>
+  Any device on your local network can then proxy through your tunnel and consume your Apps Script quota. Only enable LAN sharing on trusted networks.
+</Warning>
+
+## Startup pre-flight check
+
+When the client starts it runs an automatic end-to-end probe before opening the SOCKS5 listener. The check verifies that Apps Script is reachable via the fronted connection, that the VPS is up, and that the AES key matches on both sides. If the check fails, the client prints a specific error message (for example `HTTP 204 — key mismatch`) and continues anyway in case the issue is transient.
+
+```
+CLIENT  INFO    GooseRelayVPN client starting
+CLIENT  INFO    SOCKS5 proxy: socks5://127.0.0.1:1080
+CLIENT  INFO    pre-flight OK: relay healthy, AES key matches end-to-end
+CLIENT  INFO    ready: local SOCKS5 is listening on 127.0.0.1:1080
+```

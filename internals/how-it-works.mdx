@@ -1,0 +1,131 @@
+---
+title: "How GooseRelayVPN routes traffic: architecture deep dive"
+description: "A deep dive into how GooseRelayVPN routes TCP through domain-fronted HTTPS, multiplexes sessions, and keeps encryption end-to-end without touching Google."
+---
+
+GooseRelayVPN carries arbitrary TCP traffic through a chain of three hops — your local machine, a Google Apps Script web app, and a VPS exit server — while keeping all payload bytes AES-256-GCM encrypted at every point in the path. To a firewall or passive observer, the client appears to open a single TLS connection to a Google IP address; the actual destination is never visible in the network layer.
+
+## Traffic flow
+
+The complete path of a single browser request looks like this:
+
+```text
+Browser/App
+  -> SOCKS5  (127.0.0.1:1080)
+  -> AES-256-GCM raw-TCP frames
+  -> HTTPS to a Google edge IP   (SNI=www.google.com, Host=script.google.com)
+  -> Apps Script doPost()        (dumb forwarder, never sees plaintext)
+  -> Your VPS :8443/tunnel       (decrypts, demuxes by session_id, dials target)
+  <- Same path in reverse via long-polling
+```
+
+The same encrypted channel carries the response in the opposite direction. There is no separate return path — the VPS holds each incoming HTTP request open for up to 8 seconds and writes downstream bytes into the response body as they arrive.
+
+## Component roles
+
+<CardGroup cols={3}>
+  <Card title="goose-client" icon="monitor">
+    Runs on your local machine. Accepts SOCKS5 connections, wraps TCP bytes in AES-GCM frames, and drives the long-poll loop through the carrier package. Exposes a standard SOCKS5 proxy on `127.0.0.1:1080`.
+  </Card>
+  <Card title="Apps Script forwarder" icon="google">
+    A ~30-line JavaScript web app (`apps_script/Code.gs`) deployed to your Google account. Its only job is to forward the raw POST body to your VPS and return the VPS response verbatim. It never decrypts anything and never holds the key.
+  </Card>
+  <Card title="goose-server" icon="server">
+    Runs on your VPS. Receives encrypted batches on `POST /tunnel`, decrypts them, routes frames to their sessions by `session_id`, and dials the real upstream targets using `net.Dial`. All DNS resolution happens here.
+  </Card>
+</CardGroup>
+
+## Domain fronting
+
+Domain fronting is what makes the traffic look like ordinary Google browsing to network inspection tools.
+
+The carrier package (`internal/carrier/fronting.go`) constructs each HTTP client with two deliberately mismatched values:
+
+- **TLS SNI** — set to `www.google.com` (or another Google domain you configure). This is what the firewall sees during the TLS handshake; it identifies the server to every intermediate device on the path.
+- **HTTP Host header** — set to `script.google.com` by the URL. This is what Google's own servers read to route the request after TLS is terminated at the edge.
+
+```go
+transport := &http.Transport{
+    DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+        return dialer.DialContext(ctx, "tcp", googleIP) // always dials the Google edge IP
+    },
+    TLSClientConfig: &tls.Config{
+        ServerName: sniHost, // "www.google.com"
+    },
+    // ...
+}
+```
+
+The result: the firewall sees a TLS connection to a Google IP with SNI `www.google.com`. The Google CDN routes the request to Apps Script based on the `Host` header. Your VPS processes the bytes. No hop in the chain sees plaintext.
+
+Multiple SNI hosts can be configured in `sni` — each gets its own HTTP client with an independent TLS connection pool, distributing requests across separate per-domain throttle buckets on the Google CDN.
+
+## Session multiplexing
+
+A single SOCKS5 proxy serves many browser tabs and connections simultaneously. Each TCP connection accepted by the SOCKS5 listener becomes a **session** identified by a random 16-byte `session_id`. All active sessions share the same outbound HTTP channel to Apps Script.
+
+<Steps>
+  <Step title="New connection arrives">
+    The SOCKS5 server (`internal/socks/server.go`) accepts a TCP connection and calls `carrier.Client.NewSession(target)` to generate a random 128-bit session ID and register the session in the carrier's session map.
+  </Step>
+  <Step title="VirtualConn wraps the session">
+    The `VirtualConn` type (`internal/socks/conn.go`) implements `net.Conn` on top of the session's tx/rx queues so the SOCKS5 library treats it like a regular socket. Writes call `session.EnqueueTx`; reads block on `session.RxChan`.
+  </Step>
+  <Step title="Frames are drained and batched">
+    The carrier's poll workers (`internal/carrier/client.go`) continuously drain pending tx frames from all sessions and pack them into a single encrypted HTTP POST body. Each frame carries its `session_id` so the VPS knows which upstream connection to deliver it to.
+  </Step>
+  <Step title="VPS demultiplexes by session_id">
+    The exit server (`internal/exit/exit.go`) decodes the batch, then calls `routeIncoming(f)` for each frame. On the first frame (which carries `FlagSYN`), it dials the target and creates a server-side session. Subsequent frames are routed by their `session_id` directly to the already-open upstream connection.
+  </Step>
+  <Step title="Response frames flow back">
+    Bytes arriving from the upstream target are enqueued into the server-side session's tx buffer. The VPS writes them into the HTTP response body before returning the long-poll request. The client reads the response, decodes the batch, and routes each frame to the correct `VirtualConn` via its `RxChan`.
+  </Step>
+</Steps>
+
+## Long-poll design
+
+GooseRelayVPN uses HTTP long-polling rather than a persistent WebSocket because Apps Script's `UrlFetchApp` does not support WebSockets or persistent connections.
+
+The key parameters are:
+
+- **Long-poll window** — the VPS holds each request open for up to **8 seconds** waiting for downstream bytes (`LongPollWindow = 8 * time.Second` in `exit/exit.go`). This keeps latency low for streaming workloads without hammering Apps Script with back-to-back requests.
+- **Active drain window** — when a batch contained real data (a SYN or payload), the VPS waits a shorter **350 ms** (`ActiveDrainWindow`) before returning, so the client can quickly re-poll and deliver SYN frames for other queued sessions.
+- **Concurrent poll workers** — the client runs **3 workers per deployment ID** (`workersPerEndpoint = 3` in `carrier/client.go`). Three script keys mean 9 concurrent poll goroutines; each can independently carry upstream and downstream traffic, multiplying total throughput.
+- **Idle poll cap** — at most one idle long-poll per endpoint is allowed when there is pending tx data, preserving worker slots for sending. In pure-download mode (no pending tx) the cap rises to `numWorkers - 1` to maximise pull throughput.
+
+<Note>
+Apps Script has a practical read timeout of about 10 seconds on `UrlFetchApp`, which is why the VPS long-poll window is kept at 8 seconds — well within that limit.
+</Note>
+
+## Frame coalescing
+
+For bulk transfers (video streaming, large downloads), sending a response after every single upstream read would create many small HTTP round-trips. The VPS coalesces frames instead:
+
+When a drain produces more than `coalesceMinFrames` (4) frames and the batch is not urgent, the handler waits up to **25 ms** (`coalesceWindow`) for additional frames to accumulate before encoding the response. This reduces the number of Apps Script invocations and total base64 encoding overhead for streaming workloads.
+
+Interactive traffic (TLS handshakes, HTTP/1.1 request lines) typically produces small batches — at or below the threshold — so the coalesce wait is skipped and latency stays low. RST frames and first-reply batches are always treated as urgent and skip coalescing unconditionally.
+
+## Health-aware multi-deployment routing
+
+When `script_keys` contains more than one deployment ID, the carrier maintains a health state for each endpoint:
+
+- **Round-robin selection** — endpoints are picked in order; the index advances after each use.
+- **Exponential backoff blacklist** — a failing endpoint is excluded from the rotation for an exponentially growing window: 3 s, 6 s, 12 s, 24 s, 48 s, then 5 min, 30 min, and finally up to 1 hour for persistently broken deployments.
+- **Same-poll failover** — when multiple endpoints are configured, a failing poll attempt is retried once on a different endpoint within the same poll cycle so no tx frames are lost during transient quota events.
+
+## Key invariants
+
+<AccordionGroup>
+  <Accordion title="Authentication is the AES-GCM tag">
+    There is no password, no certificate, no API key. Any batch that fails `frame.Crypto.Open()` is silently dropped. The 128-bit GCM authentication tag provides both message integrity and peer authentication — possession of the 256-bit key is the only credential.
+  </Accordion>
+  <Accordion title="Apps Script never sees plaintext">
+    The AES key lives only on your local machine (in `client_config.json`) and your VPS (in `server_config.json`). The Apps Script forwarder copies the POST body to your VPS verbatim and returns the VPS response verbatim. It operates entirely on opaque base64-encoded ciphertext.
+  </Accordion>
+  <Accordion title="DNS travels through the tunnel">
+    The SOCKS5 server uses a `noopResolver` that returns the hostname string unchanged without performing any local DNS lookup. When clients connect with `socks5h://`, the hostname is forwarded in the SYN frame's `Target` field. DNS resolution happens at the VPS exit using the server's resolver, preventing local DNS leaks.
+  </Accordion>
+  <Accordion title="Sessions are garbage collected">
+    Completed sessions (both FIN frames exchanged) are removed from the session map after each poll cycle. Sessions that sent a FIN but never received one are reaped after 30 seconds. On the VPS side, sessions that receive no client-side frames for 10 minutes are force-closed to prevent upstream goroutine and connection leaks after ungraceful client disconnects.
+  </Accordion>
+</AccordionGroup>

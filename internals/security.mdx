@@ -1,0 +1,157 @@
+---
+title: "GooseRelayVPN security model, encryption, and key management"
+description: "How AES-256-GCM protects GooseRelayVPN traffic, what Google does and does not see, DNS privacy, key management practices, and known limitations."
+---
+
+GooseRelayVPN's security model is intentionally simple: a single 256-bit AES key shared between the client and VPS is the only credential and the only authentication mechanism. Understanding what this design provides — and what it does not — is essential before deploying the tool.
+
+## Encryption: AES-256-GCM
+
+All traffic is encrypted with AES-256-GCM (Advanced Encryption Standard in Galois/Counter Mode). This cipher provides two guarantees simultaneously:
+
+- **Confidentiality** — the ciphertext reveals nothing about the plaintext without the key.
+- **Integrity and authentication** — each sealed batch carries a 128-bit Galois Message Authentication Code (GMAC tag). Any modification to the ciphertext, nonce, or tag is detected by `cipher.AEAD.Open`, and the entire batch is dropped silently.
+
+The key is a 32-byte (256-bit) value stored as a 64-character hexadecimal string in `client_config.json` and `server_config.json`. It is loaded and parsed by `frame.NewCryptoFromHexKey` at startup:
+
+```go
+func NewCryptoFromHexKey(hexKey string) (*Crypto, error) {
+    key, err := hex.DecodeString(hexKey)
+    if err != nil {
+        return nil, fmt.Errorf("crypto: invalid hex key: %w", err)
+    }
+    if len(key) != 32 {
+        return nil, fmt.Errorf("crypto: key must be 32 bytes (AES-256), got %d", len(key))
+    }
+    // ...
+}
+```
+
+## Key generation
+
+Generate a fresh key before each deployment using the provided script:
+
+```bash
+bash scripts/gen-key.sh
+```
+
+The script runs `openssl rand -hex 32`, which outputs a cryptographically random 64-character hex string. Paste the same value into `tunnel_key` in both `client_config.json` (on your local machine) and `server_config.json` (on your VPS). The two values must be byte-identical.
+
+<Tip>
+Generate a fresh key for every deployment. Do not reuse keys across different VPS hosts or share keys between people. The key is the only gatekeeper to your tunnel.
+</Tip>
+
+## Authentication model
+
+**The GCM tag is the authentication.** There is no login, no password, no TLS certificate, and no per-user accounting. Any party that holds the 256-bit key can submit valid encrypted batches and use your tunnel. Any batch that fails `Open()` — whether from a wrong key, a modified payload, or a replayed frame with a mismatched nonce — is dropped silently by the VPS.
+
+This means:
+
+- A correct key authenticates the batch as having come from a party that knows the key.
+- There is no way to distinguish between your own client and anyone else who has obtained the key.
+- Rate-limiting and per-user tracking are not implemented.
+
+<Warning>
+Treat your `tunnel_key` like a server root password. Anyone who obtains it can route arbitrary TCP traffic through your VPS, consuming your Apps Script quota and your VPS bandwidth with no audit trail.
+</Warning>
+
+## What Google sees
+
+Apps Script is a **dumb pipe**. The `doPost` function in `apps_script/Code.gs` reads the POST body, forwards it to your VPS with `UrlFetchApp.fetch`, and returns the VPS response body — all without parsing or inspecting the content:
+
+```javascript
+function doPost(e) {
+  const payload = (e && e.postData && e.postData.contents) || '';
+  const resp = UrlFetchApp.fetch(DO_URL, {
+    method: 'post',
+    contentType: 'text/plain',
+    payload: payload,
+    // ...
+  });
+  return ContentService
+    .createTextOutput(resp.getContentText())
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+```
+
+Google receives only base64-encoded ciphertext. The AES key never touches Google's infrastructure. Google cannot decrypt the content and cannot determine the destination of your traffic from the body alone.
+
+<Note>
+Google Apps Script logs every `doPost` invocation in the execution log visible to the script owner. The log includes invocation count, timestamp, and execution duration. It does not include the request body or any decrypted content.
+</Note>
+
+## DNS privacy
+
+By default, DNS queries for every hostname your browser visits would be resolved locally on your machine — visible to your local network and ISP — even if the actual connection goes through the tunnel.
+
+GooseRelayVPN prevents this with a `noopResolver` in the SOCKS5 server (`internal/socks/server.go`). Instead of resolving hostnames locally, the server passes them through unchanged in the SYN frame's `Target` field. The VPS resolves them using its own resolver.
+
+To use this correctly, configure your SOCKS5 client with the `socks5h://` scheme (where the `h` means "hostname" resolution happens at the proxy):
+
+<Tabs>
+  <Tab title="Firefox">
+    Settings → Network Settings → Manual proxy configuration → SOCKS5 host `127.0.0.1` port `1080`. Check **Proxy DNS when using SOCKS v5**.
+  </Tab>
+  <Tab title="curl">
+    ```bash
+    curl --proxy socks5h://127.0.0.1:1080 https://example.com
+    ```
+  </Tab>
+  <Tab title="Environment variable">
+    ```bash
+    export ALL_PROXY=socks5h://127.0.0.1:1080
+    ```
+  </Tab>
+</Tabs>
+
+Using plain `socks5://` (without the `h`) causes the application to resolve DNS locally before handing the IP address to the SOCKS5 proxy, leaking every hostname you visit to your local network.
+
+## Key management practices
+
+<AccordionGroup>
+  <Accordion title="Never share config files">
+    Both `client_config.json` and `server_config.json` contain the raw `tunnel_key`. Sharing either file grants the recipient full access to your tunnel. Treat both files as secrets equivalent to private SSH keys.
+  </Accordion>
+  <Accordion title="Generate a fresh key per deployment">
+    Run `bash scripts/gen-key.sh` for every new VPS or every time you want to revoke access. There is no key rotation mechanism — to revoke, you must generate a new key and update both config files simultaneously.
+  </Accordion>
+  <Accordion title="Keep socks_host at 127.0.0.1">
+    The default `socks_host: "127.0.0.1"` restricts the SOCKS5 listener to connections from your own machine. Setting it to `0.0.0.0` lets any device on your LAN connect and use your tunnel and Apps Script quota. Only change this on trusted networks.
+  </Accordion>
+  <Accordion title="No rate-limiting or per-user accounting">
+    There is no mechanism to see how many connections are active, which targets are being reached, or how much bandwidth is being consumed per session. The key is the only gatekeeper. If you share a key, you share everything.
+  </Accordion>
+</AccordionGroup>
+
+## LAN sharing
+
+Setting `socks_host` to `0.0.0.0` in `client_config.json` makes the SOCKS5 listener reachable from other devices on your local network:
+
+```json
+{
+  "socks_host": "0.0.0.0",
+  "socks_port": 1080
+}
+```
+
+<Warning>
+Any device on your LAN can then proxy through your tunnel. There is no authentication on the SOCKS5 listener itself — all connections are accepted unconditionally. Anyone on the network can consume your Apps Script quota and VPS bandwidth. Only enable LAN sharing on networks you fully trust.
+</Warning>
+
+## Apps Script quota and logging
+
+Each Apps Script deployment is subject to Google's usage limits:
+
+- Approximately **20,000 invocations per day** per deployment on free accounts. Adding multiple `script_keys` multiplies this limit.
+- Every `doPost` call is logged in Google's Apps Script execution log, accessible to the script owner via the Apps Script editor. The log shows invocation count and duration — not request bodies or destinations.
+- Quota resets approximately at midnight Pacific time (around 10:30 AM Iran time / GMT+3:30).
+
+## Disclaimer and legal responsibility
+
+GooseRelayVPN is provided for educational, testing, and research purposes only, without warranty of any kind. You are solely responsible for:
+
+- Ensuring your use complies with all applicable local, national, and international laws and regulations.
+- Complying with Google's Terms of Service, acceptable-use policies, and Apps Script quotas.
+- Any consequences arising from the use of this software, including account suspension, network disruption, or legal liability.
+
+The developers and contributors accept no liability for direct, indirect, incidental, or consequential damages resulting from use of this project.

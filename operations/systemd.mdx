@@ -1,0 +1,177 @@
+---
+title: "Run goose-server as a persistent systemd service on your VPS"
+description: "Configure a systemd unit to keep the GooseRelayVPN exit server running across VPS reboots and crashes, with automatic restart and journald logging."
+---
+
+When you start `goose-server` manually in a terminal session, it stops the moment that session ends — on logout, on reboot, or after a network drop. To keep your exit server reliably available, you need to register it as a systemd service so the operating system starts it automatically every time the VPS boots and restarts it within seconds if it ever crashes.
+
+## Why systemd
+
+The `goose-server` process must stay alive and reachable on port 8443 at all times, because Google Apps Script will be posting encrypted frames to it continuously whenever your client is active. A dead server means the pre-flight check fails and all traffic stalls. Systemd handles the process lifecycle so you never have to SSH in just to restart a binary.
+
+## The Unit File
+
+The repository ships a ready-made unit file at `scripts/goose-relay.service`. Its contents are:
+
+```ini
+[Unit]
+Description=GooseRelayVPN exit server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root
+ExecStart=/root/goose-server-linux -config /root/server_config.json
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Two settings are especially important for a relay server: `Restart=always` ensures the process is restarted regardless of the exit code — crash, OOM kill, or a deliberate `kill` signal — and `RestartSec=3` adds a three-second cooldown before each restart attempt, which prevents a tight crash loop from hammering the system. Both `StandardOutput` and `StandardError` are routed to the systemd journal so every log line is captured by `journalctl`.
+
+## Installing the Service
+
+<Steps>
+  <Step title="Open a new unit file for editing">
+    SSH into your VPS and create the service file:
+
+    ```bash
+    sudo nano /etc/systemd/system/goose-relay.service
+    ```
+  </Step>
+
+  <Step title="Paste the unit file content">
+    Copy and paste the following content exactly:
+
+    ```ini
+    [Unit]
+    Description=GooseRelayVPN exit server
+    After=network.target
+
+    [Service]
+    Type=simple
+    WorkingDirectory=/root
+    ExecStart=/root/goose-server-linux -config /root/server_config.json
+    Restart=always
+    RestartSec=3
+    StandardOutput=journal
+    StandardError=journal
+
+    [Install]
+    WantedBy=multi-user.target
+    ```
+
+    <Note>
+      The `ExecStart` path above assumes your binary is named `goose-server-linux` and lives in `/root`. If you downloaded a different release archive or placed the binary elsewhere, update both the binary path and the `-config` path to match. For example, if you compiled from source and named it `goose-server`, the line becomes `/root/goose-server -config /root/server_config.json`.
+    </Note>
+
+    Save the file and exit (`Ctrl+O`, then `Ctrl+X` in nano).
+  </Step>
+
+  <Step title="Reload the systemd daemon">
+    After writing any new or changed unit file you must tell systemd to re-read its configuration:
+
+    ```bash
+    sudo systemctl daemon-reload
+    ```
+  </Step>
+
+  <Step title="Enable the service at boot">
+    Mark the service to start automatically whenever the VPS boots:
+
+    ```bash
+    sudo systemctl enable goose-relay
+    ```
+  </Step>
+
+  <Step title="Start the service now">
+    Start it immediately without waiting for a reboot:
+
+    ```bash
+    sudo systemctl start goose-relay
+    ```
+  </Step>
+
+  <Step title="Verify it is running">
+    Check the live status and the most recent log lines:
+
+    ```bash
+    sudo systemctl status goose-relay --no-pager
+    ```
+
+    You should see `Active: active (running)` and startup log lines similar to:
+
+    ```
+    [exit] tunnel_key loaded (32 bytes)
+    [exit] healthz: curl http://YOUR.VPS.IP:8443/healthz   (should return HTTP 200)
+    [exit] tunnel : POST http://YOUR.VPS.IP:8443/tunnel    (this is the VPS_URL in Code.gs)
+    ```
+
+    If the status is `failed` or `inactive`, check the journal output in the next section for the specific error.
+  </Step>
+</Steps>
+
+## Operational Commands
+
+Once the service is installed you will rarely need to think about it. These are the commands you reach for most often:
+
+<CardGroup cols={2}>
+  <Card title="View live logs" icon="terminal">
+    Stream log output in real time, useful for watching connections arrive:
+
+    ```bash
+    sudo journalctl -u goose-relay -f
+    ```
+  </Card>
+  <Card title="Restart after a config change" icon="arrow-rotate-right">
+    Restart cleanly to pick up a changed `server_config.json`:
+
+    ```bash
+    sudo systemctl restart goose-relay
+    ```
+  </Card>
+  <Card title="Stop the service" icon="stop">
+    Stop the server immediately (it will not start again until you start or reboot):
+
+    ```bash
+    sudo systemctl stop goose-relay
+    ```
+  </Card>
+  <Card title="View historical logs" icon="clock-rotate-left">
+    View all logs since the last boot instead of only the tail:
+
+    ```bash
+    sudo journalctl -u goose-relay -b
+    ```
+  </Card>
+</CardGroup>
+
+## Updating the Server Binary
+
+When a new release of GooseRelayVPN is published, replacing the binary on a live service requires a brief stop:
+
+<Steps>
+  <Step title="Stop the running service">
+    ```bash
+    sudo systemctl stop goose-relay
+    ```
+  </Step>
+  <Step title="Replace the binary">
+    Download and extract the new release, overwriting the existing file at `/root/goose-server-linux` (or wherever your `ExecStart` path points).
+  </Step>
+  <Step title="Restart the service">
+    ```bash
+    sudo systemctl start goose-relay
+    ```
+
+    The three-second `RestartSec` window only applies to automatic crash restarts; a manual `start` takes effect immediately.
+  </Step>
+</Steps>
+
+<Tip>
+  You do not need to run `daemon-reload` when only the binary changes. `daemon-reload` is only required when the unit file itself is modified.
+</Tip>

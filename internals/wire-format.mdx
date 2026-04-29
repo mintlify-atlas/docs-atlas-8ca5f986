@@ -1,0 +1,167 @@
+---
+title: "GooseRelayVPN wire format: frames, batches, and AES-GCM"
+description: "Complete reference for GooseRelayVPN's binary frame layout, batch envelope, AES-256-GCM sealing, and base64 HTTP transport encoding."
+---
+
+GooseRelayVPN transmits data as a sequence of typed frames packed into encrypted HTTP bodies. Every byte that leaves the client — and every byte the VPS sends back — is wrapped in an AES-256-GCM sealed batch before it is handed to Apps Script. This page documents the exact binary layout, starting from the individual frame and working outward to the HTTP body.
+
+## Frame structure (plaintext)
+
+A `Frame` is the unit of communication between the client and the VPS. Each frame belongs to one session, carries a monotonically increasing sequence number, and can carry control flags, a target address, and a payload. Frames exist only in plaintext form inside a sealed batch — they are never written to the wire individually.
+
+```text
+session_id  : 16 bytes         (random 128-bit identifier for the logical TCP connection)
+seq         : uint64, big-endian
+flags       : uint8
+target_len  : uint8
+target      : target_len bytes  (non-empty only when FlagSYN is set)
+payload_len : uint32, big-endian
+payload     : payload_len bytes
+```
+
+The Go type definition from `internal/frame/frame.go`:
+
+```go
+type Frame struct {
+    SessionID [SessionIDLen]byte // 16 bytes
+    Seq       uint64
+    Flags     uint8
+    Target    string // populated only when FlagSYN is set
+    Payload   []byte
+}
+```
+
+### Flag definitions
+
+The `flags` byte is a bitfield. All four flags are defined in `internal/frame/frame.go`:
+
+| Flag | Bit | Meaning |
+|------|-----|---------|
+| `FlagSYN` | `1 << 0` | First frame for a session; the `target` field carries the destination `host:port`. |
+| `FlagFIN` | `1 << 1` | Sender is closing its write side; no more payload frames will follow for this session. |
+| `FlagACK` | `1 << 2` | ACK-only or keepalive frame; no payload, no SYN, no FIN. Used by the pre-flight probe. |
+| `FlagRST` | `1 << 3` | Session reset; the sender has no state for this session (e.g. after a server restart). |
+
+Flags are not mutually exclusive. The SYN frame carries `FlagSYN` and may also carry a non-empty payload (the first bytes of the application stream piggybacked on the connection setup).
+
+### Size limits
+
+| Field | Maximum |
+|-------|---------|
+| `target` | 255 bytes (`maxTargetLen = 255`) |
+| `payload` | 10 MB per frame (`maxPayloadSize = 10 * 1024 * 1024`) |
+| Frame payload in practice | 256 KB (`MaxFramePayload = 256 * 1024` in both `carrier/client.go` and `exit/exit.go`) |
+
+The practical 256 KB per-frame cap exists because the entire batch is sealed in one operation — there is no per-frame crypto overhead — so fewer, larger frames reduce length-prefix and unmarshal overhead without needing a per-frame size limit for cryptographic reasons.
+
+## Batch envelope (before base64)
+
+Multiple frames are packed into a single plaintext **batch** before the batch is sealed with AES-GCM. The sealed output has this layout:
+
+```text
+nonce      : 12 bytes  (randomly generated per HTTP body)
+ciphertext : variable  (AES-GCM output, includes 16-byte authentication tag at the end)
+```
+
+The plaintext that AES-GCM encrypts has this layout:
+
+```text
+frame_count : uint16, big-endian
+for each frame:
+    frame_len : uint32, big-endian
+    frame     : frame_len bytes  (serialized Frame as described above)
+```
+
+The key design choice here is **one nonce and one authentication tag per HTTP body**, regardless of how many frames the batch contains. This replaces a previous per-frame sealing scheme and reduces crypto overhead from O(N) nonces and tags to one, cutting both CPU and wire bytes significantly for large batches.
+
+The sealing implementation in `internal/frame/crypto.go`:
+
+```go
+// Seal encrypts plaintext and returns nonce||ciphertext (tag appended by GCM).
+func (c *Crypto) Seal(plaintext []byte) ([]byte, error) {
+    nonce := make([]byte, c.aead.NonceSize()) // 12 bytes
+    if _, err := rand.Read(nonce); err != nil {
+        return nil, fmt.Errorf("crypto: nonce read: %w", err)
+    }
+    ct := c.aead.Seal(nil, nonce, plaintext, nil)
+    out := append(nonce, ct...)
+    return out, nil
+}
+```
+
+## HTTP body encoding
+
+The sealed envelope (nonce + ciphertext + tag) is base64-encoded before being placed in the HTTP POST body:
+
+```text
+HTTP body = base64(nonce || ciphertext || tag)
+```
+
+Base64 encoding is required because Apps Script's `ContentService` handles responses as text and the binary ciphertext would be corrupted by encoding or whitespace normalisation without it. The client and server both call `base64.StdEncoding.EncodeToString` and `base64.StdEncoding.Decode` respectively.
+
+<Note>
+An empty batch (no frames) is valid and produces a non-empty base64 body. The VPS writes an empty batch as the response body when the long-poll window expires with no downstream data to send.
+</Note>
+
+## End-to-end encoding pipeline
+
+<Steps>
+  <Step title="Serialize frames">
+    Each `Frame` is serialized with `Frame.Marshal()`, which writes the fixed-size header fields in big-endian order followed by the variable-length `target` and `payload` fields.
+  </Step>
+  <Step title="Build plaintext batch">
+    `EncodeBatch` prepends a `uint16` frame count, then writes each serialized frame preceded by its `uint32` length. This gives the decoder an exact byte count for each frame without needing delimiters.
+  </Step>
+  <Step title="Seal with AES-256-GCM">
+    A 12-byte cryptographically random nonce is generated. The entire plaintext batch is passed to `cipher.AEAD.Seal`, producing ciphertext with the 16-byte GCM authentication tag appended. The nonce is prepended to the ciphertext.
+  </Step>
+  <Step title="Base64-encode for transport">
+    The sealed envelope is encoded with standard base64 and written as the HTTP body with `Content-Type: text/plain`.
+  </Step>
+  <Step title="Reverse on receipt">
+    The receiver trims whitespace, base64-decodes, splits out the nonce prefix, calls `cipher.AEAD.Open`, then reads the `uint16` frame count and iterates through the `uint32`-prefixed frame records, calling `Unmarshal` for each.
+  </Step>
+</Steps>
+
+## Authentication via GCM tag
+
+There is no separate authentication mechanism. AES-GCM is an authenticated encryption scheme: `cipher.AEAD.Open` returns an error if the authentication tag does not match the ciphertext, nonce, or key. Any batch that fails `Open` is silently dropped.
+
+This means:
+
+- **Confidentiality** — the ciphertext reveals nothing about the plaintext without the key.
+- **Integrity** — any modification to the ciphertext, nonce, or tag causes the entire batch to be rejected.
+- **Authentication** — only a party that holds the 256-bit key can produce a valid sealed batch. There is no password, no certificate, and no per-user identity — key possession is the only credential.
+
+```go
+// Open inverts Seal. Returns an error on auth-tag failure.
+func (c *Crypto) Open(envelope []byte) ([]byte, error) {
+    ns := c.aead.NonceSize()
+    nonce := envelope[:ns]
+    ct := envelope[ns:]
+    pt, err := c.aead.Open(nil, nonce, ct, nil)
+    if err != nil {
+        return nil, fmt.Errorf("crypto: open: %w", err) // auth tag mismatch
+    }
+    return pt, nil
+}
+```
+
+## Nonce uniqueness
+
+Each call to `Seal` generates a fresh 12-byte nonce from `crypto/rand`. Nonces are not reused across calls. Because nonces are generated randomly from a 96-bit space, the probability of a collision across the lifetime of a deployment is negligible for realistic traffic volumes.
+
+<Warning>
+Reusing a nonce with the same key under AES-GCM completely breaks both confidentiality and authentication. The random-nonce-per-body design in `crypto.go` prevents this, but it means the key must be kept secret — a leaked key allows an attacker to both decrypt traffic and forge valid batches.
+</Warning>
+
+## Batch sizing limits
+
+The client and server both enforce limits on the number of frames per batch to keep POST bodies bounded:
+
+| Parameter | Normal sessions | High fan-out (≥24 sessions) |
+|-----------|----------------|--------------------------|
+| Max frames per batch | 48 | 144 |
+| Max frames per session per batch | 8 | 8 |
+
+When the batch cap is reached, remaining tx frames stay in their session buffers and are sent in the next poll cycle. SYN frames are always drained before data frames so new connection setup is not delayed by ongoing bulk transfers.

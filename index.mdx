@@ -1,133 +1,76 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
-icon: 'star'
+title: "GooseRelayVPN: Tunnel TCP through Google Apps Script"
+description: "GooseRelayVPN tunnels raw TCP through Google Apps Script with AES-256-GCM encryption. Traffic appears as ordinary HTTPS to Google, bypassing network filters."
 ---
 
-## Setting up
+GooseRelayVPN lets you tunnel any TCP application — browsers, SSH, IMAP, custom protocols — through a free Google Apps Script web app to your own VPS exit server. To any firewall on the path, your traffic looks like ordinary TLS to Google. Everything in flight is AES-256-GCM encrypted end-to-end; Google never sees plaintext and never holds the encryption key.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Introduction" icon="book-open" href="/introduction">
+    Understand what GooseRelayVPN is, how it works, and what you need to get started.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get the client and server running in minutes with step-by-step instructions.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Configuration reference" icon="sliders" href="/configuration/client-config">
+    Explore every client and server configuration option with defaults and examples.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Troubleshooting" icon="wrench" href="/operations/troubleshooting">
+    Diagnose and fix common setup and connectivity problems.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## How it works
 
-Everything you need to create world-class documentation.
+```
+Browser / App
+  → SOCKS5 (127.0.0.1:1080)
+  → AES-256-GCM encrypted frames
+  → HTTPS to Google edge IP  (SNI = www.google.com)
+  → Apps Script doPost()     (dumb forwarder, never sees plaintext)
+  → Your VPS :8443/tunnel    (decrypts, dials target)
+  ← Same path in reverse via long-polling
+```
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+Your application connects to the local SOCKS5 listener. GooseRelayVPN encrypts every TCP byte and POSTs batches over a domain-fronted HTTPS connection to your Apps Script deployment. The script forwards the encrypted payload verbatim to your VPS, which decrypts it and opens the real upstream connection.
 
-## Make your content agent ready
+## Key features
 
-Make your docs work for humans and AI agents alike.
+<CardGroup cols={2}>
+  <Card title="Raw TCP tunneling" icon="network-wired">
+    Tunnels any TCP protocol — not just HTTP. SSH, IMAP, custom apps all work transparently.
+  </Card>
+  <Card title="AES-256-GCM encryption" icon="lock">
+    End-to-end encryption with a key that never leaves your machine or VPS. Google sees only ciphertext.
+  </Card>
+  <Card title="Domain fronting" icon="shield-halved">
+    TLS SNI is set to `www.google.com`. Firewalls see traffic destined for Google, not your VPS.
+  </Card>
+  <Card title="Multi-deployment scaling" icon="arrows-split-up-and-left">
+    Add multiple Apps Script deployment IDs for round-robin load balancing and automatic failover.
+  </Card>
+  <Card title="Pre-flight checks" icon="circle-check">
+    Startup diagnostics verify Apps Script reachability, VPS connectivity, and AES key match before accepting connections.
+  </Card>
+  <Card title="Long-poll full-duplex" icon="arrows-left-right">
+    3 concurrent poll workers per deployment keep latency low for streaming and interactive workloads.
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Prompt component"
-    icon="robot"
-    href="/agent-ready/prompt"
-  >
-    Embed shareable AI prompts readers can copy or open in Cursor.
-  </Card>
-  <Card
-    title="Visibility"
-    icon="eye"
-    href="/agent-ready/visibility"
-  >
-    Show different content to humans and agents reading your docs.
-  </Card>
-  <Card
-    title="Contextual menu"
-    icon="bolt"
-    href="/agent-ready/contextual"
-  >
-    Give readers one-click access to Claude, ChatGPT, Cursor, and more.
-  </Card>
-  <Card
-    title="AI coding tools"
-    icon="wand-magic-sparkles"
-    href="/ai-tools/claude-code"
-  >
-    Set up Claude Code, Cursor, or Windsurf with Mintlify's skill.
-  </Card>
-</Columns>
+## What you need
 
-## Need inspiration?
+<Steps>
+  <Step title="A Linux VPS with a public IP">
+    Any provider works — a $4/month instance is sufficient. Port 8443 must be reachable from the internet.
+  </Step>
+  <Step title="A free Google account">
+    You'll deploy a ~30-line forwarder script on Google Apps Script. No billing required.
+  </Step>
+  <Step title="The goose-client and goose-server binaries">
+    Download pre-built releases for your OS or build from source with Go 1.22+.
+  </Step>
+</Steps>
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Note>
+GooseRelayVPN is provided for educational, testing, and research purposes. You are responsible for complying with all applicable laws and Google's Terms of Service.
+</Note>

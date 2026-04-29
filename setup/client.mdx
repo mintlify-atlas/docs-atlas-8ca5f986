@@ -1,0 +1,271 @@
+---
+title: "Install and run the GooseRelayVPN client on your device"
+description: "Download goose-client for your OS, configure your tunnel key and script keys, run the pre-flight check, and point your browser at the local SOCKS5 proxy."
+---
+
+The GooseRelayVPN client (`goose-client`) runs on your own computer. It listens on a local SOCKS5 port (default `127.0.0.1:1080`), encrypts outbound TCP streams with AES-256-GCM, and forwards them through your Google Apps Script relay to your VPS exit server. At startup it runs a pre-flight check that verifies Apps Script is reachable, the VPS is up, and the AES key matches end-to-end — so you get an actionable error message before any browsing begins.
+
+## Download or build the client binary
+
+<Tabs>
+
+  <Tab title="Windows">
+
+    Download the Windows release from the [Releases page](https://github.com/kianmhz/GooseRelayVPN/releases):
+
+    ```
+    GooseRelayVPN-client-vX.Y.Z-windows-amd64.zip
+    ```
+
+    Extract the ZIP. You will find `goose-client.exe` inside. Open a terminal (PowerShell or Command Prompt) in that directory to run commands.
+
+  </Tab>
+
+  <Tab title="macOS (Intel)">
+
+    Download the macOS Intel release:
+
+    ```
+    GooseRelayVPN-client-vX.Y.Z-darwin-amd64.tar.gz
+    ```
+
+    Extract it:
+
+    ```bash
+    tar -xzf GooseRelayVPN-client-vX.Y.Z-darwin-amd64.tar.gz
+    ```
+
+    On first run, macOS may show a Gatekeeper warning. Go to **System Settings → Privacy & Security** and click **Allow Anyway**, then run the binary again.
+
+  </Tab>
+
+  <Tab title="macOS (Apple Silicon)">
+
+    Download the macOS ARM release for M1/M2/M3:
+
+    ```
+    GooseRelayVPN-client-vX.Y.Z-darwin-arm64.tar.gz
+    ```
+
+    Extract it:
+
+    ```bash
+    tar -xzf GooseRelayVPN-client-vX.Y.Z-darwin-arm64.tar.gz
+    ```
+
+    On first run, macOS may show a Gatekeeper warning. Go to **System Settings → Privacy & Security** and click **Allow Anyway**, then run the binary again.
+
+  </Tab>
+
+  <Tab title="Linux">
+
+    Download the Linux release:
+
+    ```
+    GooseRelayVPN-client-vX.Y.Z-linux-amd64.tar.gz
+    ```
+
+    Extract it:
+
+    ```bash
+    tar -xzf GooseRelayVPN-client-vX.Y.Z-linux-amd64.tar.gz
+    ```
+
+  </Tab>
+
+  <Tab title="Android / Termux">
+
+    Download the Android ARM64 release for use in [Termux](https://termux.dev):
+
+    ```
+    GooseRelayVPN-client-vX.Y.Z-android-arm64.tar.gz
+    ```
+
+    Extract it in Termux:
+
+    ```bash
+    tar -xzf GooseRelayVPN-client-vX.Y.Z-android-arm64.tar.gz
+    ```
+
+  </Tab>
+
+  <Tab title="Build from source">
+
+    If you have Go 1.22 or later installed, you can build the client directly:
+
+    ```bash
+    git clone https://github.com/kianmhz/GooseRelayVPN.git
+    cd GooseRelayVPN
+    go build -o goose-client ./cmd/client
+    ```
+
+  </Tab>
+
+</Tabs>
+
+## Setup steps
+
+<Steps>
+
+  <Step title="Create client_config.json">
+
+    Copy the example config file:
+
+    ```bash
+    cp client_config.example.json client_config.json
+    ```
+
+    Open `client_config.json` and fill in your values:
+
+    ```json
+    {
+      "debug_timing": false,
+      "socks_host": "127.0.0.1",
+      "socks_port": 1080,
+      "google_host": "216.239.38.120",
+      "sni": ["www.google.com", "mail.google.com", "accounts.google.com"],
+      "script_keys": [
+        "REPLACE_WITH_DEPLOYMENT_ID",
+        "OPTIONAL_SECOND_DEPLOYMENT_ID"
+      ],
+      "tunnel_key": "REPLACE_WITH_OUTPUT_OF_scripts_gen-key.sh"
+    }
+    ```
+
+    | Field | Description |
+    |---|---|
+    | `socks_host` | Host for the local SOCKS5 listener. `127.0.0.1` restricts access to your machine only. Set to `0.0.0.0` to share with other devices on your LAN. |
+    | `socks_port` | Port for the local SOCKS5 listener. Default `1080`. |
+    | `google_host` | Google edge IP to dial (port is always 443). Any IP in the `216.239.x.120` range works. Change this if connections time out. |
+    | `sni` | SNI hostname(s) presented during the TLS handshake. Accepts a single string or an array. Multiple SNI hosts each get their own connection and throttle bucket, which can multiply available bandwidth in regions that rate-limit per domain name. |
+    | `script_keys` | Array of Apps Script Deployment IDs. At least one is required. Each additional ID spawns 3 more concurrent poll workers and adds ~20,000 requests/day of quota capacity. |
+    | `tunnel_key` | The 64-character hex AES-256 key from `gen-key.sh`. Must be byte-identical to the value in `server_config.json` on your VPS. |
+    | `debug_timing` | When `true`, logs per-session TTFB and per-poll RTT. Leave `false` in normal use. |
+
+    <Warning>
+      Never share `client_config.json`. The `tunnel_key` is in this file, and anyone with it can route arbitrary traffic through your VPS.
+    </Warning>
+
+  </Step>
+
+  <Step title="Run the client">
+
+    Start the client binary from the directory containing your config:
+
+    ```bash
+    ./goose-client -config client_config.json
+    ```
+
+    On Windows:
+
+    ```powershell
+    .\goose-client.exe -config client_config.json
+    ```
+
+  </Step>
+
+  <Step title="Verify the pre-flight check passes">
+
+    At startup, the client automatically runs an end-to-end probe before accepting any SOCKS5 connections. A successful startup looks like this:
+
+    ```
+    12:34:56  CLIENT  INFO    GooseRelayVPN client starting
+    12:34:56  CLIENT  INFO    config loaded from client_config.json
+    12:34:56  CLIENT  INFO    SOCKS5 proxy: socks5://127.0.0.1:1080
+    12:34:56  CLIENT  INFO    mode: fronting
+    12:34:56  CLIENT  INFO    fronting via 216.239.38.120 (sni=www.google.com)
+    12:34:56  CLIENT  INFO    relay endpoints: 1 (AKfycb...XXXXXX)
+    12:34:56  CLIENT  INFO    running pre-flight check (Apps Script reachable, VPS reachable, key matches)…
+    12:34:58  CLIENT  INFO    pre-flight OK: relay healthy, AES key matches end-to-end
+    12:34:58  CLIENT  INFO    ready: local SOCKS5 is listening on 127.0.0.1:1080
+    ```
+
+    The pre-flight check verifies three things in sequence: Apps Script is reachable via the fronted connection, the VPS is reachable from Apps Script, and the AES key in `client_config.json` matches the key on the VPS. If any check fails, the log line tells you exactly which step failed. The client continues running anyway in case the failure is transient.
+
+    <Note>
+      If the pre-flight fails with `HTTP 204 — key mismatch`, the `tunnel_key` values in your client and server configs do not match byte-for-byte. Copy the key from `server_config.json` on the VPS into `client_config.json` on your machine and restart.
+    </Note>
+
+  </Step>
+
+  <Step title="Configure your browser or system to use the SOCKS5 proxy">
+
+    Point your browser or operating system at `127.0.0.1:1080` using SOCKS5. It is important to enable **DNS resolution through the proxy** (sometimes called `socks5h` mode) so that DNS queries are resolved at the VPS exit, not locally — this prevents DNS leaks and ensures domain names that are blocked locally still resolve correctly.
+
+    <Tabs>
+
+      <Tab title="Firefox">
+
+        1. Open **Settings** → **General** → scroll to **Network Settings** → click **Settings**.
+        2. Select **Manual proxy configuration**.
+        3. Set **SOCKS Host** to `127.0.0.1` and **Port** to `1080`.
+        4. Select **SOCKS v5**.
+        5. Check **Proxy DNS when using SOCKS v5**.
+        6. Click **OK**.
+
+        <Tip>
+          The "Proxy DNS when using SOCKS v5" checkbox is what enables `socks5h` behavior. Without it, Firefox resolves DNS locally before the proxy sees the connection, defeating censorship circumvention for DNS-based blocks.
+        </Tip>
+
+      </Tab>
+
+      <Tab title="Chrome / Edge">
+
+        Chrome and Edge use the system proxy by default and do not support per-browser SOCKS5 configuration. Use a browser extension instead:
+
+        - **FoxyProxy** ([Chrome Web Store](https://chromewebstore.google.com/detail/foxyproxy/gcknhkkoolaabfmlnjonogaaifnjlfnp)) — set type to SOCKS5, host `127.0.0.1`, port `1080`
+        - **SwitchyOmega** — create a profile with protocol SOCKS5, server `127.0.0.1`, port `1080`
+
+        In either extension, enable the option to proxy DNS requests (sometimes labeled "Send DNS through proxy" or "Remote DNS").
+
+      </Tab>
+
+      <Tab title="macOS system-wide">
+
+        1. Open **System Settings** → **Network** → select your active network interface → **Details**.
+        2. Click **Proxies**.
+        3. Enable **SOCKS Proxy**.
+        4. Set the server to `127.0.0.1` and port to `1080`.
+        5. Click **OK** and **Apply**.
+
+        <Note>
+          macOS system-wide SOCKS5 does not expose a separate "proxy DNS" toggle. For full DNS tunneling use Firefox with the setting above, or use `socks5h://127.0.0.1:1080` in CLI tools that accept proxy URLs (e.g., `curl --proxy socks5h://127.0.0.1:1080 https://example.com`).
+        </Note>
+
+      </Tab>
+
+      <Tab title="Linux system-wide">
+
+        Set the `ALL_PROXY` environment variable in your shell session or profile:
+
+        ```bash
+        export ALL_PROXY=socks5h://127.0.0.1:1080
+        ```
+
+        The `socks5h://` scheme instructs supporting tools (curl, wget, git, etc.) to resolve DNS through the proxy rather than locally. For a desktop environment, set the SOCKS5 proxy in **Settings → Network → Network Proxy → Manual**.
+
+      </Tab>
+
+    </Tabs>
+
+  </Step>
+
+</Steps>
+
+## LAN sharing
+
+By default, the client binds to `127.0.0.1` so only your own machine can use the tunnel. To let other devices on your local network proxy through it, set `socks_host` to `0.0.0.0` in `client_config.json` and restart the client.
+
+<Warning>
+  When `socks_host` is `0.0.0.0`, any device on your LAN can route traffic through your tunnel and consume your Apps Script quota. Only do this on trusted networks.
+</Warning>
+
+## Multiple deployments for higher throughput
+
+A single Apps Script deployment handles normal browsing but may hit the ~20,000 requests/day quota under heavy use. Add more Deployment IDs to `script_keys` to scale out. The client automatically:
+
+- **Round-robins** across all configured deployments
+- **Backs off** a failing deployment exponentially (3 s, 6 s, 12 s, … up to ~48 s) and continues on the others
+- **Retries** a failed poll on a fresh deployment within the same poll cycle so no traffic is lost during transient quota or 5xx events
+
+Each additional Deployment ID also spawns 3 more concurrent poll workers, increasing parallelism and sustained throughput — not just daily quota capacity.

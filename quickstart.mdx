@@ -1,81 +1,294 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
-icon: 'rocket'
+title: "Get started with GooseRelayVPN in under 15 minutes"
+description: "Set up a working domain-fronted SOCKS5 tunnel from scratch: generate a key, deploy Apps Script, configure both binaries, and route browser traffic."
 ---
 
-## Get started in three steps
+This guide walks you through the complete end-to-end setup: from a fresh VPS and Google account to a working SOCKS5 proxy that routes your browser traffic through Google's network. Follow the steps in order — each one builds on the previous.
 
-Get your documentation site running locally and make your first customization.
+<Steps>
 
-### Step 1: Set up your local environment
+<Step title="Get a VPS">
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+You need a Linux VPS with a public IP address. Any provider works (DigitalOcean, Hetzner, Vultr, AWS Lightsail, etc.). A $4/month instance with 512 MB RAM is more than enough.
 
-### Step 2: Deploy your changes
+The only hard requirement is that **port 8443 must be reachable from the internet** — Google's servers need to POST to it. You will open this port in step 6.
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+</Step>
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+<Step title="Download or build the binaries">
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+You need two separate programs:
 
-### Step 3: Go live
+- **`goose-client`** — runs on your own computer every day
+- **`goose-server`** — runs on your VPS, set up once and left running
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+<Tabs>
+  <Tab title="Option A: pre-built releases (recommended)">
 
-## Next steps
+Visit the [Releases page](https://github.com/kianmhz/GooseRelayVPN/releases) and download the archive for your operating system.
 
-Now that you have your docs running, explore these key features:
+**On your computer**, download the client for your OS:
 
-<CardGroup cols={2}>
+| OS | Archive |
+|---|---|
+| Windows | `GooseRelayVPN-client-vX.Y.Z-windows-amd64.zip` |
+| macOS (Intel) | `GooseRelayVPN-client-vX.Y.Z-darwin-amd64.tar.gz` |
+| macOS (M1/M2/M3) | `GooseRelayVPN-client-vX.Y.Z-darwin-arm64.tar.gz` |
+| Linux | `GooseRelayVPN-client-vX.Y.Z-linux-amd64.tar.gz` |
+| Android / Termux | `GooseRelayVPN-client-vX.Y.Z-android-arm64.tar.gz` |
 
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
+**On your VPS**, SSH in and download the server binary directly:
 
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
+```bash
+wget https://github.com/kianmhz/GooseRelayVPN/releases/latest/download/GooseRelayVPN-server-vX.Y.Z-linux-amd64.tar.gz
+tar -xzf GooseRelayVPN-server-vX.Y.Z-linux-amd64.tar.gz
+```
 
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
+Replace `vX.Y.Z` with the latest version number shown on the Releases page.
 
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
+  </Tab>
+  <Tab title="Option B: build from source">
 
-</CardGroup>
+You need Go 1.22 or later. Run this on each machine (your computer for the client, your VPS for the server):
+
+```bash
+git clone https://github.com/kianmhz/GooseRelayVPN.git
+cd GooseRelayVPN
+go build -o goose-client ./cmd/client
+go build -o goose-server ./cmd/server
+```
+
+  </Tab>
+</Tabs>
+
+</Step>
+
+<Step title="Generate the AES key">
+
+Run this once from the repository root. The script calls `openssl rand -hex 32` and prints a 64-character hex string:
+
+```bash
+bash scripts/gen-key.sh
+```
+
+Copy the output. You will paste the **same value** into both `client_config.json` and `server_config.json`. This is your AES-256 encryption key — keep it secret.
+
+<Warning>
+`tunnel_key` must be byte-identical in both config files. A mismatch produces no error message on the client side — traffic simply stops flowing because every frame fails the AES-GCM authentication check on the server.
+</Warning>
+
+</Step>
+
+<Step title="Configure the client and server">
+
+Copy the example configs and fill in your key:
+
+```bash
+cp client_config.example.json client_config.json
+cp server_config.example.json server_config.json
+```
+
+Edit `client_config.json`. Paste your key into `tunnel_key` and leave `script_keys` with a placeholder for now — you will update it after deploying Apps Script in the next step:
+
+```json
+{
+  "socks_host":  "127.0.0.1",
+  "socks_port":  1080,
+  "google_host": "216.239.38.120",
+  "sni":         ["www.google.com", "mail.google.com", "accounts.google.com"],
+  "script_keys": ["PASTE_DEPLOYMENT_ID"],
+  "tunnel_key":  "PASTE_OUTPUT_OF_GEN_KEY",
+  "debug_timing": false
+}
+```
+
+Edit `server_config.json`. Paste the **same** key into `tunnel_key`:
+
+```json
+{
+  "server_host": "0.0.0.0",
+  "server_port": 8443,
+  "tunnel_key":  "SAME_VALUE_AS_CLIENT",
+  "debug_timing": false
+}
+```
+
+The `upstream_proxy` field is optional. Leave it out or empty to dial targets directly from your VPS IP.
+
+</Step>
+
+<Step title="Deploy the Apps Script forwarder">
+
+The Apps Script is a ~30-line dumb forwarder that relays encrypted payloads from Google's network to your VPS. It never decrypts anything and never holds the AES key.
+
+1. Go to [script.google.com](https://script.google.com) and sign in with your Google account.
+2. Click **New project**.
+3. Delete the default `myFunction` code and paste the following:
+
+```javascript
+// GooseRelay forwarder.
+//
+// Apps Script web app deployed as: Execute as: Me, Access: Anyone.
+// All traffic is AES-GCM encrypted by the client; this script is a dumb pipe
+// and never sees plaintext or holds the key.
+
+const DO_URL = 'http://YOUR.VPS.IP:8443/tunnel';
+
+function doPost(e) {
+  const payload = (e && e.postData && e.postData.contents) || '';
+  const resp = UrlFetchApp.fetch(DO_URL, {
+    method: 'post',
+    contentType: 'text/plain',
+    payload: payload,
+    muteHttpExceptions: true,
+    followRedirects: false,
+    deadline: 30,
+  });
+  return ContentService
+    .createTextOutput(resp.getContentText())
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+
+function doGet() {
+  return ContentService
+    .createTextOutput('GooseRelay forwarder OK')
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+```
+
+4. Replace `YOUR.VPS.IP` with your VPS's public IP address.
+5. Click **Deploy → New deployment** and set the type to **Web app**.
+6. Set **Execute as:** Me and **Who has access:** Anyone.
+7. Click **Deploy**. A dialog shows the **Deployment ID** — copy it.
+8. Paste the deployment ID into `script_keys` in `client_config.json`.
+
+<Warning>
+Every time you edit `Code.gs` — for example to update the VPS IP — you must click **Deploy → New deployment**, not just save the file. The live `/exec` URL always serves the last published version. After redeploying, update `script_keys` with the new deployment ID.
+</Warning>
+
+</Step>
+
+<Step title="Open port 8443 on your VPS firewall">
+
+On your VPS, allow inbound TCP on port 8443:
+
+```bash
+sudo ufw allow 8443/tcp
+```
+
+Then verify the port is reachable from your own computer (replace with your real VPS IP):
+
+```bash
+curl http://YOUR.VPS.IP:8443/healthz
+```
+
+You should get an empty response with HTTP 200. If `curl` times out, also check your **cloud provider's firewall** — it is separate from `ufw`:
+
+- AWS / Hetzner: Security Groups → add inbound TCP 8443
+- DigitalOcean / Vultr: Firewall Rules → add inbound TCP 8443
+
+</Step>
+
+<Step title="Start the server on your VPS">
+
+On your VPS, run:
+
+```bash
+./goose-server -config server_config.json
+```
+
+You should see output like this, confirming the key loaded and the server is listening:
+
+```text
+[exit] tunnel_key loaded (32 bytes)
+[exit] healthz: curl http://YOUR.VPS.IP:8443/healthz   (should return HTTP 200)
+[exit] tunnel : POST http://YOUR.VPS.IP:8443/tunnel    (this is the VPS_URL in Code.gs)
+```
+
+Leave this terminal open. To keep the server running after a reboot, set up the [systemd service](/operations/systemd).
+
+</Step>
+
+<Step title="Run the client on your computer">
+
+On your own machine, run:
+
+```bash
+./goose-client -config client_config.json
+```
+
+The client runs a pre-flight check at startup that verifies Apps Script is reachable, the VPS is up, and the AES key matches end-to-end. If everything is configured correctly you will see:
+
+```text
+CLIENT  INFO    GooseRelayVPN client starting
+CLIENT  INFO    SOCKS5 proxy: socks5://127.0.0.1:1080
+CLIENT  INFO    pre-flight OK: relay healthy, AES key matches end-to-end
+CLIENT  INFO    ready: local SOCKS5 is listening on 127.0.0.1:1080
+```
 
 <Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
+The pre-flight check runs automatically every time the client starts. If it fails, the log message tells you exactly what went wrong — Apps Script unreachable, VPS unreachable, or key mismatch — so you can fix it before any traffic is attempted. The client continues running even after a failed pre-flight in case the issue is transient.
+</Note>
+
+If the pre-flight fails, see [Troubleshooting](/operations/troubleshooting) for a full list of error messages and fixes.
+
+</Step>
+
+<Step title="Configure your browser to use the proxy">
+
+Point your browser at the SOCKS5 listener on `127.0.0.1:1080`.
+
+<Tabs>
+  <Tab title="Firefox">
+
+1. Open **Settings → General → Network Settings**.
+2. Select **Manual proxy configuration**.
+3. Set **SOCKS Host** to `127.0.0.1` and **Port** to `1080`.
+4. Select **SOCKS v5**.
+5. Check **Proxy DNS when using SOCKS v5** so DNS lookups are resolved at the exit, not locally.
+
+  </Tab>
+  <Tab title="Chrome / Edge">
+
+Chrome and Edge do not have built-in per-browser proxy settings on most platforms. Use an extension:
+
+- **FoxyProxy** — add a SOCKS5 proxy entry for `127.0.0.1:1080` and set it as active
+- **SwitchyOmega** — create a SOCKS5 profile for `127.0.0.1:1080`
+
+Make sure the extension is set to proxy DNS through the SOCKS server (not locally).
+
+  </Tab>
+  <Tab title="System-wide (macOS / Linux)">
+
+**macOS:** System Settings → Network → select your interface → Proxies → enable **SOCKS Proxy** → set host `127.0.0.1`, port `1080`.
+
+**Linux (GNOME):** Settings → Network → Network Proxy → Manual → set SOCKS host `127.0.0.1`, port `1080`.
+
+  </Tab>
+</Tabs>
+
+Open a website in your browser. Traffic now routes through Google's network to your VPS and out to the internet.
+
+</Step>
+
+</Steps>
+
+## Add more deployments for higher throughput
+
+Each Google Apps Script deployment is quota-limited to approximately 20,000 executions per day. The client polls about once per second at idle, so a single deployment handles normal browsing, but heavy use can hit the cap. Deploy `Code.gs` additional times — under the same account or different ones — and add all deployment IDs to `script_keys`:
+
+```json
+{
+  "script_keys": [
+    "FIRST_DEPLOYMENT_ID",
+    "SECOND_DEPLOYMENT_ID",
+    "THIRD_DEPLOYMENT_ID"
+  ]
+}
+```
+
+Each additional deployment ID adds 3 more concurrent poll workers and its own ~20,000 req/day quota bucket. The client automatically round-robins across all IDs, health-blacklists failing ones with exponential back-off, and retries on a fresh deployment within the same poll cycle so no traffic is lost during transient failures.
+
+<Note>
+All deployment IDs must point to a `Code.gs` that forwards to the **same VPS address**, and the VPS must use the same `tunnel_key`. You do not need to change anything on the VPS when adding more deployments.
 </Note>

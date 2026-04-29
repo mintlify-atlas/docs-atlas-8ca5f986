@@ -1,0 +1,86 @@
+---
+title: "GooseRelayVPN: domain-fronted SOCKS5 VPN — overview"
+description: "GooseRelayVPN tunnels raw TCP through Google Apps Script with AES-256-GCM encryption, making your traffic look like ordinary HTTPS to Google."
+---
+
+GooseRelayVPN is a SOCKS5 VPN that routes raw TCP traffic — browsers, SSH, IMAP, custom protocols — through a free Google Apps Script web app to a VPS you control. To any firewall or filter on the path, your client only ever speaks TLS to a Google IP address with `SNI=www.google.com`. Everything in flight is AES-256-GCM encrypted end-to-end: Google never sees plaintext and never holds the key.
+
+## How it works
+
+The tunnel follows this path for every TCP connection your browser or application opens:
+
+```text
+Browser / App
+  → SOCKS5  (127.0.0.1:1080)
+  → AES-256-GCM encrypted frames
+  → HTTPS to Google edge IP   (SNI=www.google.com, Host=script.google.com)
+  → Apps Script doPost()      (dumb forwarder, never sees plaintext)
+  → Your VPS :8443/tunnel     (decrypts, demuxes by session_id, dials target)
+  ← Same path in reverse via long-polling
+```
+
+Your application connects to the local SOCKS5 listener. The client encrypts each TCP chunk into AES-GCM frames and POSTs batches over a domain-fronted HTTPS connection to your Apps Script deployment. The Apps Script is a ~30-line forwarder that relays the encrypted payload verbatim to your VPS. The VPS decrypts, dials the real target, and pumps bytes back along the same path. The AES key never touches Google.
+
+<Note>
+Unlike pure Apps Script HTTP proxies, GooseRelayVPN tunnels raw TCP — anything SOCKS5 can carry — which is why a real `net.Dial` must happen on a VPS. A small $4/month instance is sufficient.
+</Note>
+
+## Key capabilities
+
+<CardGroup cols={2}>
+  <Card title="Raw TCP tunneling" icon="network-wired">
+    Tunnels any TCP protocol transparently — not just HTTP. SSH, IMAP, and custom application protocols all work through the SOCKS5 interface.
+  </Card>
+  <Card title="AES-256-GCM encryption" icon="lock">
+    Every frame is sealed with AES-256-GCM. The key lives only on your machine and your VPS. Frames that fail authentication are dropped silently.
+  </Card>
+  <Card title="Domain fronting" icon="shield-halved">
+    The TLS SNI is set to `www.google.com` and the TCP connection goes to a Google edge IP. Filters see traffic destined for Google, not your VPS.
+  </Card>
+  <Card title="SOCKS5 interface" icon="plug">
+    Any application that supports a SOCKS5 proxy works without modification. DNS travels through the tunnel when you use `socks5h://`, so DNS lookups are resolved at the exit.
+  </Card>
+  <Card title="Multi-deployment scaling" icon="arrows-split-up-and-left">
+    Add multiple Apps Script deployment IDs to `script_keys`. The client round-robins across them, health-blacklists failing ones, and spawns 3 concurrent poll workers per deployment.
+  </Card>
+  <Card title="Pre-flight diagnostics" icon="circle-check">
+    At startup the client runs an end-to-end probe that verifies Apps Script reachability, VPS connectivity, and AES key agreement before accepting any connections.
+  </Card>
+</CardGroup>
+
+## What you need
+
+Before you begin, make sure you have the following:
+
+<Steps>
+  <Step title="A Linux VPS with a public IP">
+    Any provider works. Port 8443 must be reachable from the internet (Google's servers need to POST to it). A $4/month instance is sufficient for personal use.
+  </Step>
+  <Step title="A free Google account">
+    You will deploy a ~30-line forwarder script on Google Apps Script. No billing or paid Google Workspace subscription is required.
+  </Step>
+  <Step title="The goose-client and goose-server binaries">
+    Download pre-built releases from the GitHub Releases page, or build from source with Go 1.22 or later. `goose-client` runs on your own computer; `goose-server` runs on the VPS.
+  </Step>
+</Steps>
+
+<Warning>
+Never share `client_config.json` or `server_config.json`. The AES key is stored in both files, and anyone with the key can use your tunnel and your VPS exit as if they were you.
+</Warning>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Follow the end-to-end setup guide and have a working tunnel in minutes.
+  </Card>
+  <Card title="VPS server setup" icon="server" href="/setup/vps-server">
+    Detailed instructions for configuring the goose-server on your VPS, including firewall rules and systemd service setup.
+  </Card>
+  <Card title="Apps Script setup" icon="code" href="/setup/apps-script">
+    Step-by-step guide for deploying the Code.gs forwarder and obtaining a deployment ID.
+  </Card>
+  <Card title="Configuration reference" icon="sliders" href="/configuration/client-config">
+    Complete reference for every client and server configuration field, with defaults and examples.
+  </Card>
+</CardGroup>

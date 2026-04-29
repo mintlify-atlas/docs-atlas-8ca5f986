@@ -1,0 +1,161 @@
+---
+title: "Deploy the Google Apps Script domain-fronting relay"
+description: "Create a free Apps Script web app that forwards encrypted tunnel traffic to your VPS, making your traffic appear as ordinary HTTPS requests to Google."
+---
+
+The Apps Script forwarder is the component that makes GooseRelayVPN's censorship resistance possible. Because it runs on Google's own infrastructure and is served through Google's edge network, your client only ever makes TLS connections to a Google IP address with `SNI=www.google.com` — indistinguishable from ordinary Google traffic to any firewall or deep-packet inspector on the path. The script itself is a ~30-line dumb pipe: it receives the encrypted POST body from the client and forwards it verbatim to your VPS, then returns the VPS response verbatim. The AES-256 key never touches Google, and Apps Script never sees plaintext.
+
+## How the forwarder works
+
+When your client sends a tunnel request it makes an HTTPS POST to your Apps Script `/exec` URL. The script's `doPost` handler reads `e.postData.contents` — the base64-encoded AES-GCM batch sent by the client — and uses `UrlFetchApp.fetch` to POST that same payload to your `VPS_URL`. It returns the VPS response body as plain text. The client's long-poll window is 8 seconds; the script's `deadline` is 30 seconds, giving plenty of headroom. The `doGet` handler is a health check: visiting the `/exec` URL in a browser returns `GooseRelay forwarder OK`.
+
+## The complete Code.gs file
+
+This is the full source you will paste into your Apps Script project. The only line you need to edit is `DO_URL`:
+
+```javascript Code.gs
+// GooseRelay forwarder.
+//
+// Apps Script web app deployed as: Execute as: Me, Access: Anyone (or Anyone with Google account).
+// All traffic is AES-GCM encrypted by the client; this script is a dumb pipe
+// and never sees plaintext or holds the key.
+//
+// Wire: client POSTs base64(encrypted batch). We forward the bytes verbatim
+// to DO_URL and return its response body verbatim.
+//
+// Replace DO_URL with your VPS address before deploying.
+
+const DO_URL = 'http://YOUR.DO.IP:8443/tunnel';
+
+function doPost(e) {
+  const payload = (e && e.postData && e.postData.contents) || '';
+  const resp = UrlFetchApp.fetch(DO_URL, {
+    method: 'post',
+    contentType: 'text/plain',
+    payload: payload,
+    muteHttpExceptions: true,
+    followRedirects: false,
+    deadline: 30,  // seconds; our long-poll window is 8s so this is plenty
+  });
+  return ContentService
+    .createTextOutput(resp.getContentText())
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+
+function doGet() {
+  return ContentService
+    .createTextOutput('GooseRelay forwarder OK')
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+```
+
+## Deployment steps
+
+<Steps>
+
+  <Step title="Open Google Apps Script">
+
+    Go to [script.google.com](https://script.google.com) and sign in with the Google account you want to use for the forwarder. Click **New project**. A new editor opens with a default `Code.gs` file containing an empty `myFunction`.
+
+  </Step>
+
+  <Step title="Paste the forwarder code">
+
+    Select all of the default code in the editor and delete it. Paste the full `Code.gs` content shown above.
+
+  </Step>
+
+  <Step title="Set your VPS URL">
+
+    Edit the `DO_URL` constant on line 12. Replace `YOUR.DO.IP` with your VPS's public IP address and keep port `8443` (or whatever `server_port` you configured). For example:
+
+    ```javascript
+    const DO_URL = 'http://203.0.113.42:8443/tunnel';
+    ```
+
+    Save the project with **Ctrl+S** (or **Cmd+S** on macOS).
+
+  </Step>
+
+  <Step title="Deploy as a web app">
+
+    Click **Deploy** → **New deployment** in the top-right toolbar. In the dialog that appears:
+
+    1. Click the gear icon next to **Select type** and choose **Web app**.
+    2. Set **Execute as** to **Me** (your Google account).
+    3. Set **Who has access** to **Anyone**.
+    4. Click **Deploy**.
+
+    <Warning>
+      **Who has access must be set to "Anyone"**, not "Anyone with a Google account". If it is set to the latter, unauthenticated requests from Apps Script will receive an HTML login redirect instead of your encrypted response. The client will log `relay returned non-batch payload` and traffic will not flow.
+    </Warning>
+
+    Google may ask you to authorize the deployment to make external requests (because `UrlFetchApp` is used). Follow the prompts to grant access.
+
+  </Step>
+
+  <Step title="Copy the Deployment ID">
+
+    After deployment, a dialog displays the **Deployment ID** — a long string that looks like `AKfycbw...`. Copy this value. You do not need the full `/exec` URL; the client accepts either the bare ID or the full URL.
+
+    <Tip>
+      The Deployment ID is the segment between `/s/` and `/exec` in the web app URL. For example, in `https://script.google.com/macros/s/AKfycbwXXXX/exec`, the ID is `AKfycbwXXXX`.
+    </Tip>
+
+  </Step>
+
+  <Step title="Add the Deployment ID to client_config.json">
+
+    Open `client_config.json` on your client machine and paste the Deployment ID into the `script_keys` array:
+
+    ```json
+    {
+      "script_keys": ["AKfycbwXXXX"]
+    }
+    ```
+
+    You can add multiple Deployment IDs to the array to increase throughput and daily quota — each additional ID spawns 3 more concurrent poll workers and contributes its own ~20,000 requests/day bucket.
+
+  </Step>
+
+</Steps>
+
+## Quota and capacity
+
+Each Apps Script deployment on a free Google account is limited to approximately **20,000 executions per day**. The quota resets around **10:30 AM Iran time (GMT+3:30)**, which corresponds to **midnight Pacific time**.
+
+The client polls roughly once per second when idle, so a single deployment can sustain normal browsing. For sustained or heavy use, deploy `Code.gs` multiple times — under the same account or different Google accounts — and list all Deployment IDs in `script_keys`:
+
+```json
+{
+  "script_keys": [
+    "FIRST_DEPLOYMENT_ID",
+    "SECOND_DEPLOYMENT_ID",
+    "THIRD_DEPLOYMENT_ID"
+  ]
+}
+```
+
+The client automatically round-robins across all configured deployments and exponentially backs off any that start failing, so a quota exhaustion on one deployment does not interrupt your session as long as others are available.
+
+## Updating the forwarder
+
+<Warning>
+  Every time you edit `Code.gs` — for example to point at a new VPS IP — you **must create a new deployment** via **Deploy → New deployment**. Simply saving the file or clicking "Manage deployments" does not update the live `/exec` endpoint. After redeploying, update `script_keys` in `client_config.json` with the new Deployment ID.
+</Warning>
+
+## Health check
+
+The `doGet` function acts as a health endpoint. You can verify the deployment is live by visiting the `/exec` URL in a browser or with curl:
+
+```bash
+curl "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec"
+```
+
+A healthy deployment responds with:
+
+```
+GooseRelay forwarder OK
+```
+
+If you receive an HTML page, the deployment is not live or "Who has access" is not set to "Anyone".

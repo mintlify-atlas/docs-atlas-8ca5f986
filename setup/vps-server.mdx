@@ -1,0 +1,210 @@
+---
+title: "Set up the GooseRelayVPN exit server on a Linux VPS"
+description: "Install goose-server on a Linux VPS, generate a secret key, open port 8443, and verify the server is reachable before connecting your client."
+---
+
+The VPS exit server (`goose-server`) is the only component that touches the open internet. It decrypts AES-256-GCM frame batches forwarded by your Google Apps Script deployment, demultiplexes per-session streams, and opens real TCP connections to target hosts. You set it up once and leave it running — your client and Apps Script configuration point at it permanently.
+
+## Requirements
+
+- A Linux VPS with a **public IP address** (any provider works; a $4/month instance is sufficient)
+- **Port 8443** open for inbound TCP from the internet — both at the OS firewall level and at your cloud provider's security group or firewall rules
+- `openssl` installed on the VPS (for key generation)
+
+<Steps>
+
+  <Step title="Download the pre-built server binary">
+
+    SSH into your VPS and download the latest Linux release directly. Replace `vX.Y.Z` with the version number shown on the [Releases page](https://github.com/kianmhz/GooseRelayVPN/releases).
+
+    ```bash
+    wget https://github.com/kianmhz/GooseRelayVPN/releases/latest/download/GooseRelayVPN-server-vX.Y.Z-linux-amd64.tar.gz
+    tar -xzf GooseRelayVPN-server-vX.Y.Z-linux-amd64.tar.gz
+    ```
+
+    <Note>
+      Alternatively, you can build from source if you have Go 1.22+ installed on the VPS:
+
+      ```bash
+      git clone https://github.com/kianmhz/GooseRelayVPN.git
+      cd GooseRelayVPN
+      go build -o goose-server ./cmd/server
+      ```
+    </Note>
+
+  </Step>
+
+  <Step title="Generate the shared secret key">
+
+    Run the key generation script once. It calls `openssl rand -hex 32` and prints a 64-character hex string. You will paste the **same value** into both `server_config.json` here and `client_config.json` on your client machine.
+
+    ```bash
+    bash scripts/gen-key.sh
+    ```
+
+    Example output:
+
+    ```
+    a3f7c1e2d4b6908f12345678abcdef01a3f7c1e2d4b6908f12345678abcdef01
+    ```
+
+    <Warning>
+      Never share this key. Anyone who has it can use your VPS as a tunnel exit, consuming your bandwidth with no authentication beyond the AES-GCM tag.
+    </Warning>
+
+  </Step>
+
+  <Step title="Create server_config.json">
+
+    Copy the example config and fill in your key:
+
+    ```bash
+    cp server_config.example.json server_config.json
+    ```
+
+    Open `server_config.json` and replace the placeholder values:
+
+    ```json
+    {
+      "server_host": "0.0.0.0",
+      "server_port": 8443,
+      "tunnel_key": "SAME_VALUE_AS_CLIENT_tunnel_key",
+      "upstream_proxy": "OPTIONAL_socks5://127.0.0.1:40000",
+      "debug_timing": false
+    }
+    ```
+
+    | Field | Description |
+    |---|---|
+    | `server_host` | Bind address. `0.0.0.0` listens on all interfaces. |
+    | `server_port` | The port Apps Script will POST to. Must match the port in `Code.gs`. |
+    | `tunnel_key` | Your 64-char hex AES-256 key from `gen-key.sh`. Must be byte-identical to the client's value. |
+    | `upstream_proxy` | *(Optional)* Route all outbound connections through a SOCKS5 proxy — for example `socks5://127.0.0.1:40000` to send traffic through Cloudflare WARP installed locally. When set, target sites see the Cloudflare IP instead of your VPS IP. Leave empty or omit to dial directly. |
+    | `debug_timing` | When `true`, logs per-session DNS resolution and TCP dial latency so you can pinpoint where time is going. Leave `false` in normal operation. |
+
+    <Note>
+      To use `upstream_proxy` with Cloudflare WARP, install WARP on the VPS (`warp-cli connect`) and set the proxy address to WARP's local SOCKS5 listener, typically `socks5://127.0.0.1:40000`.
+    </Note>
+
+  </Step>
+
+  <Step title="Open port 8443 in the firewall">
+
+    Allow inbound TCP on port 8443 at the OS level:
+
+    ```bash
+    sudo ufw allow 8443/tcp
+    ```
+
+    You must also add an inbound rule in your **cloud provider's firewall** if applicable — this is separate from `ufw`:
+
+    - **AWS / Hetzner:** Security Groups → add inbound TCP 8443 from `0.0.0.0/0`
+    - **DigitalOcean / Vultr:** Firewall Rules → add inbound TCP 8443
+    - **Linode:** Firewall → add inbound TCP 8443
+
+  </Step>
+
+  <Step title="Start the server">
+
+    Run the server binary, pointing it at your config file:
+
+    ```bash
+    ./goose-server -config server_config.json
+    ```
+
+    On a successful start you will see output like this:
+
+    ```
+    [exit] tunnel_key loaded (32 bytes)
+    [exit] healthz: curl http://YOUR.VPS.IP:8443/healthz   (should return HTTP 200)
+    [exit] tunnel : POST http://YOUR.VPS.IP:8443/tunnel    (this is the VPS_URL in Code.gs)
+    ```
+
+    If `debug_timing` is enabled, an additional line appears:
+
+    ```
+    [exit] debug_timing enabled — per-session dial breakdown will be logged
+    ```
+
+    If `upstream_proxy` is set, you will see:
+
+    ```
+    [exit] upstream_proxy enabled — outbound connections routed via SOCKS5 socks5://127.0.0.1:40000
+    ```
+
+  </Step>
+
+  <Step title="Verify the server is reachable">
+
+    From your **local machine** (not the VPS), run:
+
+    ```bash
+    curl http://YOUR.VPS.IP:8443/healthz
+    ```
+
+    You should receive an empty HTTP 200 response. If `curl` times out or the connection is refused, double-check both the `ufw` rule and your cloud provider's inbound firewall rules for TCP port 8443.
+
+  </Step>
+
+  <Step title="Keep the server running after reboots (systemd)">
+
+    To have `goose-server` start automatically when the VPS reboots, create a systemd unit. Adjust paths if your binary is not in `/root`:
+
+    ```bash
+    sudo nano /etc/systemd/system/goose-relay.service
+    ```
+
+    Paste the following:
+
+    ```ini
+    [Unit]
+    Description=GooseRelayVPN exit server
+    After=network.target
+
+    [Service]
+    Type=simple
+    WorkingDirectory=/root
+    ExecStart=/root/goose-server-linux -config /root/server_config.json
+    Restart=always
+    RestartSec=3
+    StandardOutput=journal
+    StandardError=journal
+
+    [Install]
+    WantedBy=multi-user.target
+    ```
+
+    <Note>
+      The pre-built Linux release binary is named `goose-server-linux`. If you compiled from source and named it `goose-server`, update the `ExecStart` line accordingly.
+    </Note>
+
+    Then enable and start it:
+
+    ```bash
+    sudo systemctl daemon-reload
+    sudo systemctl enable goose-relay
+    sudo systemctl start goose-relay
+    sudo systemctl status goose-relay --no-pager
+    ```
+
+  </Step>
+
+</Steps>
+
+## Common startup errors
+
+<AccordionGroup>
+
+  <Accordion title="port 8443 is already in use">
+    Another process is bound to port 8443. Find it with `sudo lsof -i :8443` and stop it, or change `server_port` in `server_config.json` to a free port (and update `Code.gs` accordingly).
+  </Accordion>
+
+  <Accordion title="permission denied binding address">
+    Ports below 1024 require root. Port 8443 does not — if you see this error, check that no other `goose-server` process is running and that `server_host` is a valid bind address.
+  </Accordion>
+
+  <Accordion title="curl to /healthz times out">
+    The OS firewall rule was applied but the cloud provider's security group or firewall still blocks inbound TCP 8443. Log into your cloud console and add an inbound allow rule for TCP port 8443 from any source.
+  </Accordion>
+
+</AccordionGroup>
